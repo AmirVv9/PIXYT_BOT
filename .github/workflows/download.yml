@@ -16,6 +16,9 @@ run-name: Download
 #   MT_SPOILER = set to 0 to switch the spoiler on large (MTProto) files off; it is on by default.
 # - The job talks to the bot's Worker (heartbeat, Cancel button, result, cookies). Without that address in the
 #   job (manual runs) all of this is simply skipped.
+# - Warm runners: after a job the runner can stay alive for a few minutes (set in the bot's admin panel, Limits)
+#   and takes the next job at once. Every job still runs in its own process; the runner ends by itself when it
+#   has been idle for that time or reached its maximum life.
 
 on:
   workflow_dispatch:
@@ -76,7 +79,7 @@ env:
 jobs:
   download:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 345   # a warm runner may stay up for a long while (its life is set in the bot's admin panel)
     steps:
       - name: Tools cache key
         id: ck
@@ -164,7 +167,7 @@ jobs:
           key: ${{ steps.tools.outputs.cache-primary-key }}
 
       - name: Download and send
-        timeout-minutes: 25
+        timeout-minutes: 340
         env:
           JOB: ${{ inputs.job }}
           URL: ${{ inputs.url }}
@@ -190,7 +193,9 @@ jobs:
             sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg
           fi
-          "$TOOLS_DIR/venv/bin/python" - <<'PY'
+          W="$RUNNER_TEMP/prixt"
+          mkdir -p "$W"
+          cat > "$W/main.py" <<'PY'
           import asyncio, base64, glob, hashlib, html as htmllib, importlib, ipaddress, json, math, os, re, signal, socket, subprocess, sys, threading, time, traceback
           from urllib.parse import urljoin, urlparse
           import requests
@@ -225,6 +230,7 @@ jobs:
           MT_SPOILER = (os.environ.get("MT_SPOILER", "") or "").strip().lower() not in ("0", "false", "off", "no")  # spoiler on large files
           CB, JOB_ID, JOB_TOKEN = "", "", ""          # Worker callback address, job id, job token (set by load_job)
           NB = False                                  # True: the Worker has no queue, so no Cancel/Retry buttons and no heartbeats
+          SV = bool(os.environ.get("DL_SUP"))         # running under the supervisor: this runner may serve further jobs
           RP = ""                                     # id of the user's own message to reply to (only when it was not deleted)
           ATTEMPT = 0
           PROG_INT = 7.0                              # seconds between live progress edits (the Worker raises it when jobs share a chat)
@@ -252,7 +258,7 @@ jobs:
           # ============================================================================
           SITES = [
               "instagram.com", "tiktok.com", "twitter.com", "x.com", "reddit.com", "redd.it", "pin.it",
-              "youtube.com", "youtu.be", "pornhub.com",
+              "youtube.com", "youtu.be", "pimpbunny.com",
           ]
           # pinterest.* with any country domain is matched separately below.
           # ============================================================================
@@ -416,6 +422,18 @@ jobs:
               return "\u2588" * n + "\u2591" * (width - n)
 
 
+          class Smooth:
+              """Exponential moving average, so that speed and ETA do not jump around between two updates."""
+              def __init__(self, alpha=0.3):
+                  self.v, self.a = None, alpha
+
+              def feed(self, x):
+                  if x is None or x <= 0:
+                      return self.v
+                  self.v = x if self.v is None else self.v * (1 - self.a) + x * self.a
+                  return self.v
+
+
           def render(stage, done=None, total=None, speed=None, eta=None, frac=None):
               lines = [stage]
               if frac is None and done is not None and total:
@@ -459,6 +477,8 @@ jobs:
                   self.block_until = 0.0
                   self.dead = False
                   self.frozen = False          # set when the job is being cancelled: no more progress edits
+                  self.extra = 0.0             # seconds added to the interval after Telegram complained about flooding
+                  self.flood_at = 0.0
                   self.lock = threading.Lock()
 
               def set(self, text, force=False):
@@ -468,7 +488,7 @@ jobs:
                       now = time.time()
                       if text == self.last_text or now < self.block_until:
                           return
-                      if not force and now - self.last_t < PROG_INT:
+                      if not force and now - self.last_t < PROG_INT + self.extra:
                           return
                       extra = {}
                       k = cancel_kb()
@@ -477,6 +497,8 @@ jobs:
                       r = tg("editMessageText", timeout=15, chat_id=CHAT, message_id=STATUS, text=text, **extra)
                       if r.get("ok"):
                           self.last_t, self.last_text = now, text
+                          if self.extra and now - self.flood_at > 45:
+                              self.extra = max(0.0, self.extra - 1.0)   # calm again: speed back up step by step
                           return
                       desc = str(r.get("description", ""))
                       if "not modified" in desc:
@@ -484,6 +506,8 @@ jobs:
                       elif r.get("error_code") == 429:
                           wait = int((r.get("parameters") or {}).get("retry_after", 5))
                           self.block_until = now + wait + 1
+                          self.extra = min(10.0, self.extra + 2.0)      # slow down a little for a while
+                          self.flood_at = now
                       elif "not found" in desc.lower() or "MESSAGE_ID_INVALID" in desc:
                           self.dead = True
                       else:
@@ -529,6 +553,8 @@ jobs:
               if not (CB and JOB_ID and JOB_TOKEN) or (NB and op != "ck"):
                   return None
               body = dict(data, op=op, id=JOB_ID, jt=JOB_TOKEN)
+              if SV:
+                  body["sv"] = True
               for i in range(tries):
                   try:
                       r = requests.post(CB.rstrip("/") + "/cb", json=body, timeout=timeout)
@@ -602,11 +628,28 @@ jobs:
               os._exit(0)
 
 
+          def leave_quietly():
+              """The Worker says another run owns this job: stop without touching the status message or reporting anything."""
+              print("This job is already handled by another run, leaving.")
+              sys.stdout.flush()
+              status.frozen = True
+              kill_children()
+              try:
+                  clear_out()
+              except Exception:
+                  pass
+              REPORTED[0] = True
+              mark_done()
+              os._exit(0)
+
+
           def start_heartbeat():
               """Every few seconds: 'I am alive' + 'has the user asked to cancel?'. The first call is immediate."""
               if not (CB and JOB_ID and JOB_TOKEN):
                   return
               first = cb_call("hb", timeout=10, tries=1, run=os.environ.get("GITHUB_RUN_ID", ""))
+              if first and first.get("dup"):
+                  leave_quietly()
               if first and first.get("cancel"):
                   cancel_now()
 
@@ -614,6 +657,8 @@ jobs:
                   while True:
                       time.sleep(HB_EVERY)
                       r = cb_call("hb", timeout=10, tries=1, run=os.environ.get("GITHUB_RUN_ID", ""))
+                      if r and r.get("dup"):
+                          leave_quietly()
                       if r and r.get("cancel"):
                           cancel_now()
 
@@ -865,6 +910,7 @@ jobs:
                                    text=True, errors="replace", bufsize=1)
               ids, res = [], {"err": "", "too_big": False, "filtered": False, "total": 0}
               total_items = 0
+              sm, sm_cur = Smooth(), None
               for line in p.stdout:
                   line = line.rstrip("\n")
                   if line.startswith("PRG|"):
@@ -875,6 +921,11 @@ jobs:
                               ids.append(cur)
                           done, total = num(parts[3]), num(parts[4]) or num(parts[5])
                           speed, eta = num(parts[6]), num(parts[7])
+                          if cur != sm_cur:
+                              sm, sm_cur = Smooth(), cur      # a new item starts: forget the old speed
+                          speed = sm.feed(speed)
+                          if speed and total and done is not None:
+                              eta = max(0.0, (total - done) / speed)   # ETA from the smoothed speed, not from the last burst
                           fi, fc = num(parts[8]), num(parts[9])
                           frac = (fi / fc) if (not total and fc and fi) else None
                           shown = max(total_items, len(ids))
@@ -2210,6 +2261,176 @@ jobs:
                   print("Unexpected error:", redact(traceback.format_exc())[-1500:])
                   sys.exit(1)
           PY
+          cat > "$W/report.py" <<'PY'
+          import base64, hashlib, json, os, urllib.parse, urllib.request
+          # The job already told the user what happened -> nothing to add.
+          if os.path.exists("/tmp/dlbot_done"):
+              raise SystemExit
+          m = None
+          p = "/tmp/dlbot_meta.json"
+          if os.path.exists(p):
+              m = json.load(open(p))
+          elif os.environ.get("JOB", "").strip():
+              # Failed before the job was decoded (for example while installing tools): decode it here.
+              try:
+                  from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+                  key = hashlib.sha256(("dlbot-job-v1|" + os.environ["BOT_TOKEN"]).encode()).digest()
+                  job = os.environ["JOB"].strip()
+                  raw = base64.urlsafe_b64decode(job + "=" * (-len(job) % 4))
+                  d = json.loads(AESGCM(key).decrypt(raw[:12], raw[12:], None))
+                  m = {"chat": str(d.get("c", "")), "status": str(d.get("s", "") or ""),
+                       "cb": str(d.get("cb", "") or ""), "id": str(d.get("id", "") or ""), "jt": str(d.get("jt", "") or ""),
+                       "nb": bool(d.get("nb"))}
+              except Exception:
+                  pass
+          if not m:
+              raise SystemExit
+          cancelled = False
+          if m.get("cb") and m.get("id") and m.get("jt") and not m.get("nb"):
+              # Free the queue slot and learn whether the user had asked to cancel.
+              try:
+                  body = json.dumps({"op": "done", "id": m["id"], "jt": m["jt"], "ok": False, "retryable": True,
+                                     "cancelled": False, "reason": "crash", "ids": []}).encode()
+                  req = urllib.request.Request(m["cb"].rstrip("/") + "/cb", body, {"Content-Type": "application/json"})
+                  cancelled = bool(json.load(urllib.request.urlopen(req, timeout=20)).get("cancelled"))
+              except Exception:
+                  pass
+          if not m.get("status"):
+              raise SystemExit
+          retry = bool(m.get("cb") and m.get("id")) and not cancelled and not m.get("nb")
+          text = "Cancelled\nThe download was stopped." if cancelled else (
+              "Something went wrong\nReason: The download stopped unexpectedly.\nNext step: Try again.")
+          kb = {"inline_keyboard": [[{"text": "Retry", "callback_data": "r:" + m["id"]}]] if retry else []}
+          data = urllib.parse.urlencode({
+              "chat_id": m["chat"], "message_id": m["status"], "text": text, "reply_markup": json.dumps(kb),
+          }).encode()
+          try:
+              urllib.request.urlopen("https://api.telegram.org/bot" + os.environ["BOT_TOKEN"] + "/editMessageText", data, timeout=20)
+          except Exception:
+              pass
+          PY
+          cat > "$W/sup.py" <<'PY'
+          # Supervisor: runs one download job per child process and, when the Worker asks for it, keeps this runner
+          # alive for a while so the next job starts without waiting for a new GitHub runner.
+          import base64, hashlib, json, os, shutil, signal, subprocess, sys, time
+          import requests
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          TOKEN = os.environ["BOT_TOKEN"]
+          MAIN = os.environ["DL_MAIN"]          # the download script
+          REPORT = os.environ["DL_REPORT"]      # tells the user when a job died without saying anything
+          DONE, META, COOKIES = "/tmp/dlbot_done", "/tmp/dlbot_meta.json", "/tmp/ytdlp_cookies.txt"
+          JOB_TIMEOUT = float(os.environ.get("DL_JOB_TIMEOUT", 25 * 60))
+          POLL_TIMEOUT = float(os.environ.get("DL_POLL_TIMEOUT", 25))   # the Worker holds a poll for about 15 seconds
+          RETRY_SLEEP = float(os.environ.get("DL_RETRY_SLEEP", 3))
+
+
+          def unseal(sealed):
+              key = hashlib.sha256(("dlbot-job-v1|" + TOKEN).encode()).digest()
+              raw = base64.urlsafe_b64decode(sealed + "=" * (-len(sealed) % 4))
+              return json.loads(AESGCM(key).decrypt(raw[:12], raw[12:], None))
+
+
+          def kill_group(pid):
+              try:
+                  os.killpg(pid, signal.SIGKILL)
+              except (ProcessLookupError, PermissionError, OSError):
+                  pass
+
+
+          def forget(path):
+              try:
+                  os.remove(path)
+              except OSError:
+                  pass
+
+
+          def run_job(sealed, warm=False):
+              """One job in its own process (and process group), so nothing of it can leak into the next one."""
+              for p in (DONE, META, COOKIES):
+                  forget(p)
+              env = dict(os.environ, JOB=sealed)
+              if warm:
+                  env["DL_SUP"] = "1"   # tells the job (and through it the Worker) that this runner can take more jobs
+              rc = 1
+              proc = subprocess.Popen([sys.executable, MAIN], env=env, start_new_session=True)
+              try:
+                  rc = proc.wait(timeout=JOB_TIMEOUT)
+              except subprocess.TimeoutExpired:
+                  print("The job ran too long and was stopped.")
+                  kill_group(proc.pid)
+                  rc = 124
+              finally:
+                  kill_group(proc.pid)   # yt-dlp, ffmpeg, the tunnel...: nothing may outlive its job
+              if not os.path.exists(DONE):
+                  # The job died without telling the user (crash, killed): say so, exactly like the failure step does.
+                  try:
+                      subprocess.run([sys.executable, REPORT], env=env, timeout=90)
+                  except Exception as e:
+                      print("could not report the failure:", type(e).__name__)
+              shutil.rmtree("out", ignore_errors=True)
+              forget(COOKIES)
+              return rc
+
+
+          def ask(cb, op, rid, rt):
+              """Talks to the Worker. Returns the answer, {"exit": True} when the Worker refuses us, or None on a network problem."""
+              try:
+                  r = requests.post(cb.rstrip("/") + "/cb", json={"op": op, "rid": rid, "rt": rt, "run": os.environ.get("GITHUB_RUN_ID", "")},
+                                    timeout=POLL_TIMEOUT)
+                  if r.status_code == 403:
+                      return {"exit": True}
+                  if r.ok:
+                      return r.json()
+              except Exception as e:
+                  print("worker not reachable:", type(e).__name__)
+              return None
+
+
+          def main():
+              sealed = os.environ.get("JOB", "").strip()
+              try:
+                  first = unseal(sealed)
+              except Exception:
+                  first = {}
+              rid, rt, cb = str(first.get("rid", "") or ""), str(first.get("rt", "") or ""), str(first.get("cb", "") or "")
+              try:
+                  keep, life = int(first.get("wk") or 0), int(first.get("wl") or 0)
+              except (TypeError, ValueError):
+                  keep = life = 0
+              warm = bool(rid and rt and cb.startswith("https://") and keep > 0 and life > 0)
+              t_start = time.time()
+              rc = run_job(sealed, warm)
+              if not warm:
+                  sys.exit(rc)     # the classic behaviour: one job, then the runner ends (a real failure keeps its exit code)
+              print("runner stays available for the next job")
+              fails = 0
+              while time.time() - t_start < life:
+                  t0 = time.time()
+                  r = ask(cb, "next", rid, rt)
+                  if r is None:
+                      fails += 1
+                      if fails >= 6:
+                          break
+                      time.sleep(min(10.0, RETRY_SLEEP * fails))
+                      continue
+                  fails = 0
+                  if r.get("exit"):
+                      break
+                  if r.get("job"):
+                      run_job(r["job"], True)
+                      continue
+                  if time.time() - t0 < 1.0:
+                      time.sleep(1.0)   # an immediate "nothing yet": never spin
+              ask(cb, "bye", rid, rt)
+              print("runner finished")
+              sys.exit(0)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+          DL_MAIN="$W/main.py" DL_REPORT="$W/report.py" exec "$TOOLS_DIR/venv/bin/python" "$W/sup.py"
 
       - name: Report unexpected failure
         if: failure() || cancelled()
