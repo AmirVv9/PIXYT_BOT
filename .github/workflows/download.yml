@@ -208,6 +208,7 @@ jobs:
           CHAT = os.environ.get("CHAT_ID", "").strip()
           THREAD = os.environ.get("THREAD_ID", "").strip()
           STATUS = os.environ.get("STATUS_ID", "").strip()
+          IM = ""   # inline_message_id: set when the result goes into an inline message (the user typed @bot in some chat)
           QUALITY = (os.environ.get("QUALITY", "H").strip().upper() or "H")[:1]
           SHOW_SRC = True
           SPOILER = os.environ.get("SPOILER", "true").strip().lower() != "false"
@@ -258,7 +259,7 @@ jobs:
           # ============================================================================
           SITES = [
               "instagram.com", "tiktok.com", "twitter.com", "x.com", "reddit.com", "redd.it", "pin.it",
-              "youtube.com", "youtu.be", "pornhub.com",
+              "youtube.com", "youtu.be", "pimpbunny.com",
           ]
           # pinterest.* with any country domain is matched separately below.
           # ============================================================================
@@ -336,6 +337,7 @@ jobs:
           VIDEO_EXT = (".mp4", ".mov", ".m4v", ".webm", ".mkv")
           PHOTO_EXT = (".jpg", ".jpeg", ".png", ".webp")
           UA = {"User-Agent": "Mozilla/5.0"}
+          PAGE_COOKIES = {}                    # site -> cookies its pages set (sent back on follow-up requests to the same site)
 
           PRG = ("PRG|%(progress.status)s|%(info.id)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s"
                  "|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s"
@@ -389,6 +391,9 @@ jobs:
 
 
           def notify(text):
+              if IM:   # an inline job uploads into the bot's own vault chat: the inline message is the only thing the user sees
+                  print("note skipped (inline job)")
+                  return
               tg("sendMessage", chat_id=CHAT, text=text, **thread_args())
 
 
@@ -470,6 +475,11 @@ jobs:
               return kb([{"text": "Retry", "callback_data": "r:" + JOB_ID}]) if (CB and JOB_ID and not NB) else None
 
 
+          def status_target():
+              """Where the progress text lives: a message in the chat, or an inline message."""
+              return {"inline_message_id": IM} if IM else {"chat_id": CHAT, "message_id": STATUS}
+
+
           class Status:
               def __init__(self):
                   self.last_t = 0.0
@@ -482,7 +492,7 @@ jobs:
                   self.lock = threading.Lock()
 
               def set(self, text, force=False):
-                  if not STATUS or self.dead or self.frozen:
+                  if not (STATUS or IM) or self.dead or self.frozen:
                       return
                   with self.lock:
                       now = time.time()
@@ -494,7 +504,7 @@ jobs:
                       k = cancel_kb()
                       if k:
                           extra["reply_markup"] = k
-                      r = tg("editMessageText", timeout=15, chat_id=CHAT, message_id=STATUS, text=text, **extra)
+                      r = tg("editMessageText", timeout=15, text=text, **status_target(), **extra)
                       if r.get("ok"):
                           self.last_t, self.last_text = now, text
                           if self.extra and now - self.flood_at > 45:
@@ -516,12 +526,11 @@ jobs:
               def finish(self, text, markup=None):
                   """Final text in the status message (waits out a flood limit); falls back to a new message.
                   The progress keyboard is always replaced: by `markup` (for example Retry) or by nothing."""
-                  if STATUS and not self.dead:
+                  if (STATUS or IM) and not self.dead:
                       wait = self.block_until - time.time()
                       if 0 < wait <= 15:
                           time.sleep(wait)
-                      r = tg("editMessageText", timeout=15, chat_id=CHAT, message_id=STATUS, text=text,
-                             reply_markup=markup or EMPTY_KB)
+                      r = tg("editMessageText", timeout=15, text=text, reply_markup=markup or EMPTY_KB, **status_target())
                       if r.get("ok") or "not modified" in str(r.get("description", "")):
                           return
                   notify(text)
@@ -530,11 +539,57 @@ jobs:
           status = Status()
           PROBLEMS = []   # (error key, args) for things that could not be sent (reported at the end)
           SENT_IDS = []   # Telegram message ids of everything delivered, in order (used for the duplicate cache)
+          FID_BY_MSG = {}  # message id -> Bot API file_id record {"t": kind, "i": file_id, ...}: lets inline mode reuse the file
+
+
+          def fid_of(msg):
+              """The Bot API file_id of the media in a sent message: {"t": kind, "i": file_id, "s": size, "d": seconds, "w", "h"}."""
+              for key, kind in (("animation", "animation"), ("video", "video"), ("photo", "photo"), ("document", "document")):
+                  v = msg.get(key)
+                  if key == "photo":
+                      v = v[-1] if isinstance(v, list) and v else None   # the biggest size
+                  if not isinstance(v, dict) or not v.get("file_id"):
+                      continue
+                  rec = {"t": kind, "i": str(v["file_id"])}
+                  for src, dst in (("file_size", "s"), ("duration", "d"), ("width", "w"), ("height", "h")):
+                      if isinstance(v.get(src), int):
+                          rec[dst] = v[src]
+                  return rec
+              return None
+
+
+          def note_fid(msg):
+              try:
+                  rec = fid_of(msg)
+                  if rec:
+                      FID_BY_MSG[msg["message_id"]] = rec
+              except Exception as e:
+                  print("file_id note failed:", type(e).__name__)
+
+
+          def fid_via_forward(ids):
+              """A file sent over MTProto comes back without a Bot API file_id. Forwarding the message inside the same chat
+              returns a full Message that has it; the forwarded copy is deleted at once."""
+              for mid in ids:
+                  r = tg("forwardMessage", timeout=60, chat_id=CHAT, from_chat_id=CHAT, message_id=mid, disable_notification="true")
+                  if r.get("ok"):
+                      rec = fid_of(r["result"])
+                      if rec:
+                          FID_BY_MSG[mid] = rec
+                      tg("deleteMessage", chat_id=CHAT, message_id=r["result"]["message_id"])
+                  else:
+                      print("file_id lookup failed:", str(r.get("description", ""))[:80])
+
+
+          def out_fids():
+              return [dict(FID_BY_MSG[i], m=i) for i in SENT_IDS if i in FID_BY_MSG][:30]
           REPORTED = [False]
           CANCELLED = [False]
 
 
           def clear_status():
+              if IM:   # the Worker turns the inline message into the media itself
+                  return
               if STATUS:
                   tg("deleteMessage", chat_id=CHAT, message_id=STATUS)
 
@@ -573,7 +628,7 @@ jobs:
                   return
               REPORTED[0] = True
               cb_call("done", timeout=15, tries=3, ok=bool(ok), retryable=bool(retryable), cancelled=bool(cancelled),
-                      reason=str(reason)[:40], ids=SENT_IDS[:100])
+                      reason=str(reason)[:40], ids=SENT_IDS[:100], fids=out_fids())
 
 
           def kill_children():
@@ -680,7 +735,7 @@ jobs:
 
           # ---------- Job payload ----------
           def load_job():
-              global URL, CHAT, THREAD, STATUS, QUALITY, SHOW_SRC, SPOILER, UP, MODE
+              global URL, CHAT, THREAD, STATUS, QUALITY, SHOW_SRC, SPOILER, UP, MODE, IM
               global CB, JOB_ID, JOB_TOKEN, ATTEMPT, PROG_INT, HB_EVERY, NB, RP
               if JOB:
                   try:
@@ -706,6 +761,8 @@ jobs:
                       NB = bool(d.get("nb"))
                       rp = str(d.get("rp", "") or "")
                       RP = rp if re.fullmatch(r"\d{1,15}", rp) else ""
+                      im = str(d.get("im", "") or "").strip()
+                      IM = im if re.fullmatch(r"[A-Za-z0-9_=-]{1,200}", im) else ""
                       PROG_INT = max(4.0, min(30.0, float(d.get("pi", 7) or 7)))
                       HB_EVERY = max(3.0, min(15.0, float(d.get("hi", 5) or 5)))
                   except Exception as e:
@@ -726,6 +783,8 @@ jobs:
                           print("::add-mask::" + v)
               if JOB_TOKEN:
                   print("::add-mask::" + JOB_TOKEN)
+              if IM:
+                  print("::add-mask::" + IM)
               if not URL or not re.fullmatch(r"-?\d+", CHAT or ""):
                   print("Missing or invalid url/chat_id.")
                   sys.exit(1)
@@ -733,7 +792,7 @@ jobs:
                   print("Invalid thread_id/status_id.")
                   sys.exit(1)
               with open(META, "w") as fh:
-                  json.dump({"chat": CHAT, "status": STATUS, "cb": CB, "id": JOB_ID, "jt": JOB_TOKEN, "nb": NB}, fh)
+                  json.dump({"chat": CHAT, "status": STATUS, "im": IM, "cb": CB, "id": JOB_ID, "jt": JOB_TOKEN, "nb": NB}, fh)
 
 
           def parse_cookie_lines(text):
@@ -1045,20 +1104,61 @@ jobs:
               return host_is_public(p.hostname)
 
 
+          # Cookies a page set, kept per site so that the next request to the same site (the media file itself) looks like the
+          # same visitor. Many video sites hand out a file link that only works together with the cookie of the page.
+          def base_domain(host):
+              parts = (host or "").lower().strip("[]").split(".")
+              return ".".join(parts[-2:]) if len(parts) >= 2 else (host or "")
+
+
+          def remember_cookies(host, resp):
+              try:
+                  jar = resp.cookies
+                  got = jar.get_dict() if hasattr(jar, "get_dict") else dict(jar.items())
+              except Exception:
+                  return
+              clean = {}
+              for k, v in list(got.items())[:40]:
+                  k, v = str(k), str(v)
+                  if re.fullmatch(r"[!#-+\--:<-~]+", k) and re.fullmatch(r"[!#-+\--:<-~]*", v) and len(v) < 2000:
+                      clean[k] = v
+              if clean:
+                  PAGE_COOKIES.setdefault(base_domain(host), {}).update(clean)
+
+
+          def cookie_header(host):
+              jar = PAGE_COOKIES.get(base_domain(host))
+              return "; ".join("%s=%s" % kv for kv in jar.items()) if jar else ""
+
+
           def http_get(url, headers=None, timeout=30, proxies=None, stream=False, impersonate=False):
-              """GET that follows redirects by hand and checks each hop. Returns (response, final url) or (None, url)."""
+              """GET that follows redirects by hand and checks each hop. Returns (response, final url) or (None, url).
+              impersonate=True sends the request with a real browser's TLS fingerprint (curl_cffi): sites behind a
+              Cloudflare-like protection refuse plain python requests."""
               cur = url
               for _ in range(MAX_HOPS + 1):
                   if not safe_url(cur):
                       print("blocked an address that is not public")
                       return None, cur
+                  host = urlparse(cur).hostname or ""
+                  hdrs = dict(headers or {})
+                  if not any(k.lower() == "cookie" for k in hdrs):
+                      ck = cookie_header(host)
+                      if ck:
+                          hdrs["Cookie"] = ck
                   if impersonate:
                       from curl_cffi import requests as cr
-                      r = cr.get(cur, impersonate="chrome", timeout=timeout, headers=headers, proxies=proxies,
-                                 allow_redirects=False)
+                      kw = dict(impersonate="chrome", timeout=timeout, headers=hdrs, proxies=proxies, allow_redirects=False)
+                      if stream:
+                          kw["stream"] = True
+                      try:
+                          r = cr.get(cur, **kw)
+                      except TypeError:
+                          kw.pop("stream", None)   # an older curl_cffi without streaming: the body is read in one piece
+                          r = cr.get(cur, **kw)
                   else:
-                      r = requests.get(cur, headers=headers, timeout=timeout, proxies=proxies, allow_redirects=False,
-                                       stream=stream)
+                      r = requests.get(cur, headers=hdrs, timeout=timeout, proxies=proxies, allow_redirects=False, stream=stream)
+                  remember_cookies(host, r)
                   loc = r.headers.get("location")
                   if r.status_code in (301, 302, 303, 307, 308) and loc:
                       if stream:
@@ -1072,39 +1172,57 @@ jobs:
 
           # ---------- HTTP helpers for the fallbacks ----------
           def fetch_file(url, path, label, image_only=False, video=False, referer=None, use_proxy=False):
-              """Stream a URL to disk while updating the progress bar. Returns True on success."""
-              headers = dict(UA)
+              """Stream a URL to disk while updating the progress bar. Returns True on success.
+              A plain request goes first; when the site refuses it (403, a challenge page, a dropped connection) the same
+              download is repeated with a real browser's TLS fingerprint and the cookies the page set."""
+              for impersonate in (False, True):
+                  res = _fetch_once(url, path, label, image_only, video, referer, use_proxy, impersonate)
+                  if res != "retry":
+                      return res is True
+              return False
+
+
+          def _fetch_once(url, path, label, image_only, video, referer, use_proxy, impersonate):
+              """True = saved, False = give up (too big, blocked address...), "retry" = worth trying the browser-like request."""
+              if impersonate:
+                  headers = {"Accept": "*/*", "Accept-Language": "en-US,en;q=0.9"}   # curl_cffi adds the browser's own User-Agent
+              else:
+                  headers = dict(UA)
               if referer:
                   headers["Referer"] = referer
               limit = size_limit()
+              resp = None
               try:
-                  resp, _ = http_get(url, headers=headers, timeout=60, proxies=proxies_for(use_proxy), stream=True)
+                  resp, _ = http_get(url, headers=headers, timeout=60, proxies=proxies_for(use_proxy), stream=True,
+                                     impersonate=impersonate)
                   if resp is None:
                       return False
-                  with resp:
-                      if resp.status_code != 200:
-                          return False
-                      ctype = resp.headers.get("content-type", "")
-                      if image_only and not ctype.startswith("image/"):
-                          return False
-                      if video and ctype.startswith("text/"):
-                          return False
-                      total = int(resp.headers.get("content-length") or 0) or None
-                      if total and total > limit:
-                          print("download refused: file is over the size limit")
-                          return False
-                      done, t0 = 0, time.time()
-                      with open(path, "wb") as fh:
-                          for chunk in resp.iter_content(1 << 20):
-                              fh.write(chunk)
-                              done += len(chunk)
-                              if done > limit:
-                                  print("download stopped: file is over the size limit")
-                                  fh.close()
-                                  os.remove(path)
-                                  return False
-                              sp = done / max(time.time() - t0, 0.001)
-                              status.set(render(label, done, total, sp, ((total - done) / sp) if total else None))
+                  if resp.status_code != 200:
+                      print("download refused: HTTP", resp.status_code, "(browser-like)" if impersonate else "")
+                      return "retry"
+                  ctype = resp.headers.get("content-type", "") or ""
+                  if image_only and not ctype.startswith("image/"):
+                      print("download refused: not an image:", ctype[:40])
+                      return "retry"
+                  if video and ctype.startswith("text/"):
+                      print("download refused: a web page instead of a video")
+                      return "retry"
+                  total = int(resp.headers.get("content-length") or 0) or None
+                  if total and total > limit:
+                      print("download refused: file is over the size limit")
+                      return False
+                  done, t0 = 0, time.time()
+                  with open(path, "wb") as fh:
+                      for chunk in resp.iter_content(1 << 20):
+                          fh.write(chunk)
+                          done += len(chunk)
+                          if done > limit:
+                              print("download stopped: file is over the size limit")
+                              fh.close()
+                              os.remove(path)
+                              return False
+                          sp = done / max(time.time() - t0, 0.001)
+                          status.set(render(label, done, total, sp, ((total - done) / sp) if total else None))
                   return True
               except Exception as e:
                   print("download failed:", type(e).__name__)
@@ -1112,7 +1230,13 @@ jobs:
                       os.remove(path)
                   except OSError:
                       pass
-                  return False
+                  return "retry"
+              finally:
+                  if resp is not None:
+                      try:
+                          resp.close()
+                      except Exception:
+                          pass
 
 
           def page_get(url, referer=None, use_proxy=False, impersonate=True, headers=None, timeout=30):
@@ -1142,10 +1266,12 @@ jobs:
                   return 0, "", url
 
 
-          def json_get(url, use_proxy=False):
+          def json_get(url, use_proxy=False, headers=None):
               try:
-                  r, _ = http_get(url, headers={"User-Agent": BROWSER_UA, "Accept": "application/json"}, timeout=30,
-                                  proxies=proxies_for(use_proxy))
+                  hdrs = {"User-Agent": BROWSER_UA, "Accept": "application/json"}
+                  if headers:
+                      hdrs.update(headers)
+                  r, _ = http_get(url, headers=hdrs, timeout=30, proxies=proxies_for(use_proxy))
                   if r is None or r.status_code != 200 or int(r.headers.get("content-length") or 0) > MAX_PAGE:
                       return None
                   return r.json()
@@ -1239,6 +1365,264 @@ jobs:
               return [{"url": fix(play), "kind": "video"}] if play else []
 
 
+          # ---------- Instagram (fallback when yt-dlp cannot read a photo post) ----------
+          # Goals: every picture of a swipe post (not just the first), the full uncropped picture (not the square "zoomed"
+          # preview), and videos inside swipe posts. The data comes from, in this order:
+          #   1. the web API, when a logged-in cookie is available (YTDLP_COOKIES secret or the admin panel)
+          #   2. the JSON that the public embed page and the post page carry (shortcode_media / carousel_media)
+          #   3. plain "display_url" strings in the page text
+          #   4. og:image / the embed picture (can be a centre crop: last resort)
+          IG_UA = BROWSER_UA
+          IG_REF = "https://www.instagram.com/"
+          IG_APP_ID = "936619743392459"
+          IG_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+          IG_HOST_RE = re.compile(r"cdninstagram|fbcdn|scontent", re.I)
+          IG_CROP_RE = re.compile(r"stp=(?:[^&]*?_)?c\d+(?:\.\d+){3}", re.I)   # a centre crop: the picture would look "zoomed"
+
+
+          def ig_media_id(code):
+              """The numeric media id of a short code (the code is that number written in a 64-letter alphabet)."""
+              if not code or len(code) > 11:
+                  return None
+              n = 0
+              for ch in code:
+                  i = IG_ALPHABET.find(ch)
+                  if i < 0:
+                      return None
+                  n = n * 64 + i
+              return n
+
+
+          def cookie_header_from_file(suffix):
+              """'name=value; ...' of the cookies in COOKIES_FILE that belong to a site ('' when there are none)."""
+              try:
+                  with open(COOKIES_FILE, encoding="utf-8") as fh:
+                      lines = fh.read().splitlines()
+              except OSError:
+                  return ""
+              out, now = {}, time.time()
+              for line in lines:
+                  line = line.replace("#HttpOnly_", "", 1)
+                  if line.startswith("#"):
+                      continue
+                  f = line.split("\t")
+                  if len(f) != 7:
+                      continue
+                  dom = f[0].lstrip(".").lower()
+                  if not (dom == suffix or dom.endswith("." + suffix) or suffix.endswith("." + dom)):
+                      continue
+                  try:
+                      exp = int(f[4])
+                  except ValueError:
+                      exp = 0
+                  if exp and exp < now:
+                      continue
+                  out[f[5]] = f[6]
+              return "; ".join("%s=%s" % kv for kv in out.items())
+
+
+          def clean_js_url(s):
+              """A link taken from escaped page text: https:\\/\\/a.b\\u0026c -> https://a.b&c"""
+              s = re.sub(r"\\+u0026", "&", s)
+              s = re.sub(r"\\+/", "/", s)
+              return htmllib.unescape(s).strip().rstrip("\\")
+
+
+          def ig_image_urls(node):
+              """Links of one picture, best first: biggest uncropped version first, centre crops last."""
+              found = []   # (cropped, -pixels, order, url)
+
+              def push(url, w, h):
+                  if isinstance(url, str) and url.startswith("http"):
+                      found.append((1 if IG_CROP_RE.search(url) else 0, -(int(w or 0) * int(h or 0)), len(found), url))
+
+              for c in (node.get("image_versions2") or {}).get("candidates") or []:
+                  if isinstance(c, dict):
+                      push(c.get("url"), c.get("width"), c.get("height"))
+              for r in node.get("display_resources") or []:
+                  if isinstance(r, dict):
+                      push(r.get("src"), r.get("config_width"), r.get("config_height"))
+              biggest = min([f[1] for f in found] or [0])
+              dim = node.get("dimensions") or {}
+              area = int(dim.get("width") or 0) * int(dim.get("height") or 0)
+              push(node.get("display_url"), 1, max(area, -biggest))   # the full-size link of the post data
+              found.sort()
+              out = []
+              for _, _, _, u in found:
+                  if u not in out:
+                      out.append(u)
+              return out[:3]
+
+
+          def ig_video_url(node):
+              best, area = None, -1
+              for v in node.get("video_versions") or []:
+                  if isinstance(v, dict) and str(v.get("url", "")).startswith("http"):
+                      a = int(v.get("width") or 0) * int(v.get("height") or 0)
+                      if a > area:
+                          best, area = v["url"], a
+              u = node.get("video_url")
+              return best or (u if isinstance(u, str) and u.startswith("http") else None)
+
+
+          def ig_node_item(node):
+              """One picture or video of a post as a media item (None when the data has no usable link)."""
+              if node.get("is_video") is True or node.get("media_type") == 2 or node.get("video_versions") or node.get("video_url"):
+                  v = ig_video_url(node)
+                  return {"url": v, "kind": "video", "referer": IG_REF} if v else None
+              urls = ig_image_urls(node)
+              if not urls:
+                  return None
+              item = {"url": urls[0], "kind": "photo", "referer": IG_REF}
+              if len(urls) > 1:
+                  item["alts"] = [{"url": u, "kind": "photo", "referer": IG_REF} for u in urls[1:]]
+              return item
+
+
+          def ig_find_root(obj, code):
+              """The dict of the post itself inside a big JSON document (the one whose short code matches)."""
+              stack, seen = [obj], 0
+              while stack and seen < 300000:
+                  o = stack.pop()
+                  seen += 1
+                  if isinstance(o, dict):
+                      if (o.get("shortcode") == code or o.get("code") == code) and (
+                              o.get("edge_sidecar_to_children") or o.get("carousel_media") or o.get("display_url")
+                              or o.get("image_versions2") or o.get("video_versions") or o.get("video_url")):
+                          return o
+                      stack.extend(o.values())
+                  elif isinstance(o, list):
+                      stack.extend(o)
+              return None
+
+
+          def ig_root_items(root):
+              """All media of a post, in swipe order."""
+              kids = []
+              sc = root.get("edge_sidecar_to_children")
+              if isinstance(sc, dict):
+                  kids = [e.get("node") for e in (sc.get("edges") or []) if isinstance(e, dict)]
+              if not kids and isinstance(root.get("carousel_media"), list):
+                  kids = root["carousel_media"]
+              if not kids:
+                  kids = [root]
+              items = []
+              for k in kids:
+                  it = ig_node_item(k) if isinstance(k, dict) else None
+                  if it:
+                      items.append(it)
+              return items[:MAX_ITEMS]
+
+
+          def ig_dig(text, out, depth=0):
+              """Finds "shortcode_media" objects in page text, also when they sit inside (nested) JSON strings."""
+              dec = json.JSONDecoder()
+              for m in re.finditer(r'"(?:xdt_)?shortcode_media"\s*:\s*(?=\{)', text):
+                  try:
+                      obj, _ = dec.raw_decode(text, m.end())
+                      out.append({"shortcode_media": obj})
+                  except ValueError:
+                      pass
+              if depth >= 3:
+                  return
+              for m in re.finditer(r'\\+"(?:xdt_)?shortcode_media\\+"', text):
+                  # inside an escaped JSON string: find the string it belongs to, decode it one level and look again
+                  start = m.start()
+                  while start > 0 and not (text[start - 1] == '"' and (start < 2 or text[start - 2] != "\\")):
+                      start -= 1
+                  lit = re.compile(r'"(?:[^"\\]|\\.)*"').match(text, start - 1) if start > 0 else None
+                  if lit:
+                      try:
+                          inner = json.loads(lit.group(0))
+                      except ValueError:
+                          continue
+                      if isinstance(inner, str) and inner != text:
+                          ig_dig(inner, out, depth + 1)
+                  break
+
+
+          def ig_json_blobs(page):
+              blobs, dec = [], json.JSONDecoder()
+              for m in re.finditer(r'"contextJSON"\s*:\s*("(?:[^"\\]|\\.)*")', page):
+                  try:
+                      blobs.append(json.loads(json.loads(m.group(1))))
+                  except ValueError:
+                      pass
+              for m in re.finditer(r"__additionalDataLoaded\s*\(\s*[^,]+,\s*", page):
+                  try:
+                      obj, _ = dec.raw_decode(page, m.end())
+                      blobs.append(obj)
+                  except ValueError:
+                      pass
+              for m in re.finditer(r'<script[^>]+type=["\']application/json["\'][^>]*>(.*?)</script>', page, re.S):
+                  try:
+                      blobs.append(json.loads(m.group(1)))
+                  except ValueError:
+                      pass
+              ig_dig(page, blobs)
+              return blobs
+
+
+          def ig_items_from_page(page, code):
+              """Structured read of a post page: the longest swipe list found in any of its JSON pieces."""
+              best = []
+              for blob in ig_json_blobs(page):
+                  root = ig_find_root(blob, code)
+                  if root:
+                      items = ig_root_items(root)
+                      if len(items) > len(best):
+                          best = items
+              return best
+
+
+          def ig_regex_items(page):
+              """Plain "display_url" strings of a page (also in escaped form), one per distinct picture."""
+              out, seen = [], set()
+              for mm in re.finditer(r'display_url\\*"\s*:\s*\\*"((?:[^"\\]|\\.)*?)(?=\\*")', page):
+                  u = clean_js_url(mm.group(1))
+                  key = urlparse(u).path
+                  if u.startswith("http") and IG_HOST_RE.search(host_of(u)) and key not in seen:
+                      seen.add(key)
+                      out.append({"url": u, "kind": "photo", "referer": IG_REF})
+              out.sort(key=lambda it: 1 if IG_CROP_RE.search(it["url"]) else 0)   # stable: uncropped first, order kept
+              return out[:MAX_ITEMS]
+
+
+          def ig_meta_items(page):
+              """og:image and the embed picture: they work for every public post but can be a centre crop."""
+              out, seen = [], set()
+
+              def add(u):
+                  u = htmllib.unescape(u).strip()
+                  key = urlparse(u).path
+                  if u.startswith("http") and IG_HOST_RE.search(host_of(u)) and key not in seen:
+                      seen.add(key)
+                      out.append({"url": u, "kind": "photo", "referer": IG_REF})
+
+              for mm in re.finditer(r'class="EmbeddedMediaImage"[^>]*\ssrc="([^"]+)"', page):
+                  add(mm.group(1))
+              for mm in re.finditer(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', page, re.I):
+                  add(mm.group(1))
+              return out
+
+
+          def ig_api_items(code, use_proxy):
+              """The web API answer for a post: exact and complete, but it needs a logged-in cookie."""
+              mid = ig_media_id(code)
+              ck = cookie_header_from_file("instagram.com")
+              if not mid or "sessionid=" not in ck:
+                  return []
+              hdrs = {"User-Agent": IG_UA, "X-IG-App-ID": IG_APP_ID, "Cookie": ck, "Accept": "*/*",
+                      "X-Requested-With": "XMLHttpRequest", "Referer": IG_REF}
+              d = json_get("https://www.instagram.com/api/v1/media/%d/info/" % mid, use_proxy, headers=hdrs)
+              for it in (d or {}).get("items") or []:
+                  if isinstance(it, dict):
+                      got = ig_root_items(it)
+                      if got:
+                          return got
+              return []
+
+
           def instagram_items(use_proxy):
               if "instagram.com" not in host_of(URL):
                   return []
@@ -1246,27 +1630,38 @@ jobs:
               if not m:
                   return []
               code = m.group(1)
-              urls = []
-
-              def add(u):
-                  u = htmllib.unescape(u).strip()
-                  if u.startswith("http") and re.search(r"cdninstagram|fbcdn|scontent", host_of(u)) and u not in urls:
-                      urls.append(u)
-
+              items = ig_api_items(code, use_proxy)
+              if items:
+                  print("instagram: web api,", len(items), "item(s)")
+                  return items
+              best, pages, embed = [], [], ""
               for page_url in ("https://www.instagram.com/p/%s/embed/captioned/" % code, "https://www.instagram.com/p/%s/" % code):
                   status_code, page, _ = page_get(page_url, use_proxy=use_proxy, impersonate=False,
                                                   headers={"User-Agent": "facebookexternalhit/1.1"})
                   if status_code != 200 or not page:
                       continue
-                  for mm in re.finditer(r'"display_url"\s*:\s*"([^"]+)"', page):
-                      add(jstr(mm.group(1)))
-                  for mm in re.finditer(r'class="EmbeddedMediaImage"[^>]*\ssrc="([^"]+)"', page):
-                      add(mm.group(1))
-                  for mm in re.finditer(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', page, re.I):
-                      add(mm.group(1))
-                  if urls:
-                      break
-              return [{"url": u, "kind": "photo", "referer": "https://www.instagram.com/"} for u in urls[:MAX_ITEMS]]
+                  pages.append(page)
+                  if "/embed/" in page_url:
+                      embed = page
+                  got = ig_items_from_page(page, code)
+                  if len(got) > len(best):
+                      best = got
+                  if len(best) >= 2:
+                      break   # a swipe post: the first page already had the whole list
+              if best:
+                  print("instagram: page data,", len(best), "item(s)")
+                  return best
+              if embed:   # only the embed page is clean enough for this (the post page also lists other posts)
+                  got = ig_regex_items(embed)
+                  if got:
+                      print("instagram: display_url strings,", len(got), "item(s)")
+                      return got
+              for page in pages:
+                  got = ig_meta_items(page)
+                  if got:
+                      print("instagram: meta image,", len(got), "item(s) (may be cropped)")
+                      return got
+              return []
 
 
           def reddit_media_from_post(p):
@@ -1327,6 +1722,35 @@ jobs:
               return []
 
 
+          # KVS ("Kernel Video Sharing") players hide the real file link: the page holds "function/0/https://site/get_file/..."
+          # together with a license code, and the player scrambles the 32-character hash inside the link with it.
+          def kvs_license_token(code):
+              code = code.replace("$", "")
+              values = [int(ch) for ch in code]
+              mod = code.replace("0", "1")
+              center = len(mod) // 2
+              mod = str(4 * abs(int(mod[:center + 1]) - int(mod[center:])))[:center + 1]
+              return [(values[i + o] + int(cur)) % 10 for i, cur in enumerate(mod) for o in range(4)]
+
+
+          def kvs_real_url(u, code):
+              if not u.startswith("function/0/"):
+                  return u
+              parsed = urlparse(u[len("function/0/"):])
+              token = kvs_license_token(code)
+              parts = parsed.path.split("/")
+              size = 32
+              digest = parts[3][:size]
+              order = list(range(size))
+              acc = 0
+              for src in reversed(range(size)):
+                  acc += token[src]
+                  dest = (src + acc) % size
+                  order[src], order[dest] = order[dest], order[src]
+              parts[3] = "".join(digest[i] for i in order) + parts[3][size:]
+              return parsed._replace(path="/".join(parts)).geturl()
+
+
           def generic_items(use_proxy, url=None, depth=0):
               """Last resort for sites without a yt-dlp extractor: read the page and look for the video file."""
               target = url or URL
@@ -1336,15 +1760,35 @@ jobs:
                   return []
               base = final or target
               cands = []
+              height = {}   # candidate link -> height the page announces for it (KVS: video_alt_url_text: '720p')
+              lic = re.search(r"""license_code\s*[:=]\s*["'](\$[0-9]+)["']""", page)
+              lic = lic.group(1) if lic else ""
 
-              def add(u):
+              def add(u, q=0):
                   u = htmllib.unescape(u).replace("\\/", "/").replace("\\u0026", "&").strip().rstrip("\\")
+                  variants = [u]
                   if u.startswith("function/"):
+                      variants = []
+                      if lic:
+                          try:
+                              variants.append(kvs_real_url(u, lic))
+                          except Exception as e:
+                              print("kvs decode failed:", type(e).__name__)
                       i = u.find("http")
-                      u = u[i:] if i >= 0 else u
-                  u = urljoin(base, u)
-                  if u.startswith("http") and re.search(r"\.(?:mp4|m3u8|webm|mov)(?:[/?#]|$)", u, re.I) and u not in cands:
-                      cands.append(u)
+                      if i >= 0:
+                          variants.append(u[i:])   # without the scrambling: some sites accept it as it is
+                  for v in variants:
+                      v = urljoin(base, v)
+                      if v.startswith("http") and re.search(r"\.(?:mp4|m3u8|webm|mov)(?:[/?#]|$)", v, re.I) and v not in cands:
+                          cands.append(v)
+                          if q:
+                              height[v] = q
+
+              labels = {}
+              for mm in re.finditer(r"""(video_(?:alt_)?url\d*)_text["']?\s*[:=]\s*["'](\d{3,4})p?["']""", page, re.I):
+                  labels[mm.group(1).lower()] = int(mm.group(2))
+              for mm in re.finditer(r"""["']?(video_url|video_alt_url\d*)["']?\s*[:=]\s*["']([^"']+)["']""", page, re.I):
+                  add(mm.group(2), labels.get(mm.group(1).lower(), 0))
 
               patterns = [
                   r'<meta[^>]+property=["\']og:video(?::secure_url|:url)?["\'][^>]+content=["\']([^"\']+)',
@@ -1359,25 +1803,33 @@ jobs:
                   for mm in re.finditer(pat, page, re.I):
                       add(mm.group(1) if mm.groups() else mm.group(0))
 
+              cap = LADDER[START.get(QUALITY, 0)]
+
+              def height_of(u):
+                  if u in height:
+                      return height[u]
+                  hint = re.findall(r"(?<![0-9])(2160|1440|1080|720|480|360|240)(?![0-9])", u.lower())
+                  return max(int(h) for h in hint) if hint else 0
+
               def score(u):
                   low = u.lower()
                   s = 0
                   if re.search(r"preview|trailer|teaser|thumb|sprite|/ads?/|promo", low):
                       s -= 1000
-                  if ".m3u8" in low:
-                      s += 50
-                  else:
-                      s += 100
-                  hint = re.findall(r"(?<![0-9])(2160|1440|1080|720|480|360|240)(?![0-9])", low)
-                  if hint:
-                      s += max(int(h) for h in hint) // 10
+                  s += 50 if ".m3u8" in low else 100
+                  h = height_of(u)
+                  s += h // 10
+                  if cap and h > cap:
+                      s -= 300   # the user asked for a lower quality: stay under it when the page offers that
                   return -s
 
               cands.sort(key=score)
-              print("page scan: candidates", len(cands))
+              here = base_domain(host_of(target))
+              print("page scan: candidates", len(cands), "| same site:", sum(1 for c in cands if base_domain(host_of(c)) == here),
+                    "| license code found:", bool(lic))
               if cands:
                   mk = lambda u: {"url": u, "kind": "stream" if ".m3u8" in u.lower() else "video", "referer": target}
-                  items = [mk(u) for u in cands[:3]]
+                  items = [mk(u) for u in cands[:5]]
                   first = items[0]
                   first["alts"] = items[1:]
                   return [first]
@@ -1425,6 +1877,13 @@ jobs:
               path = "out/i%03d%s" % (idx, ext)
               if not fetch_file(it["url"], path, T["download"], image_only=(kind == "photo"), video=(kind == "video"),
                                 referer=ref, use_proxy=use_proxy):
+                  if kind == "video":
+                      # Last resort for a direct video link: yt-dlp downloads it with its own browser impersonation,
+                      # redirect handling and the referer (what a plain request is often refused for).
+                      prefix = "i%03d_" % idx
+                      ytdlp(sort_for(LADDER[START.get(QUALITY, 0)]), size_limit(), url=it["url"], referer=ref,
+                            use_proxy=use_proxy, prefix=prefix)
+                      return [f for f in files() if os.path.basename(f).startswith(prefix)]
                   return []
               if it.get("audio"):
                   apath = "out/i%03d_audio.m4a" % idx
@@ -1561,6 +2020,7 @@ jobs:
                   with open(path, "rb") as fh:
                       j = api_post(m, data, {fld: fh}, 300)
                   if j.get("ok"):
+                      note_fid(j["result"])
                       return [j["result"]["message_id"]]
               STATE["send_failed"] = True
               return []
@@ -1588,6 +2048,8 @@ jobs:
                   data.update(thread_args())
                   j = api_post("sendMediaGroup", data, fhs, 900)
                   if j.get("ok"):
+                      for m in j["result"]:
+                          note_fid(m)
                       return [m["message_id"] for m in j["result"]]
               except Exception as e:
                   print("album error:", type(e).__name__)
@@ -2006,6 +2468,8 @@ jobs:
                                   await client.start(bot_token=TOKEN)
                                   peer = await resolve_peer(client)
                               ids = await mt_send_one(client, peer, seg[1], label, cap)
+                              if IM and ids:   # inline results need a Bot API file_id: get it by forwarding inside the vault
+                                  await loop.run_in_executor(None, fid_via_forward, ids)
                           except Exception as e:
                               print("mtproto send failed:", type(e).__name__, redact(str(e))[:300])
                               STATE["send_failed"] = True
@@ -2227,7 +2691,7 @@ jobs:
               if cut:
                   notes.append(T["cut_note"] % MAX_ITEMS)
               report_done(True, reason="ok" if clean else "partial")
-              if notes:
+              if notes and not IM:
                   notify("\n\n".join(notes))
               clear_status()
               mark_done()
@@ -2278,7 +2742,7 @@ jobs:
                   job = os.environ["JOB"].strip()
                   raw = base64.urlsafe_b64decode(job + "=" * (-len(job) % 4))
                   d = json.loads(AESGCM(key).decrypt(raw[:12], raw[12:], None))
-                  m = {"chat": str(d.get("c", "")), "status": str(d.get("s", "") or ""),
+                  m = {"chat": str(d.get("c", "")), "status": str(d.get("s", "") or ""), "im": str(d.get("im", "") or ""),
                        "cb": str(d.get("cb", "") or ""), "id": str(d.get("id", "") or ""), "jt": str(d.get("jt", "") or ""),
                        "nb": bool(d.get("nb"))}
               except Exception:
@@ -2295,15 +2759,14 @@ jobs:
                   cancelled = bool(json.load(urllib.request.urlopen(req, timeout=20)).get("cancelled"))
               except Exception:
                   pass
-          if not m.get("status"):
+          if not (m.get("status") or m.get("im")):
               raise SystemExit
           retry = bool(m.get("cb") and m.get("id")) and not cancelled and not m.get("nb")
           text = "Cancelled\nThe download was stopped." if cancelled else (
               "Something went wrong\nReason: The download stopped unexpectedly.\nNext step: Try again.")
           kb = {"inline_keyboard": [[{"text": "Retry", "callback_data": "r:" + m["id"]}]] if retry else []}
-          data = urllib.parse.urlencode({
-              "chat_id": m["chat"], "message_id": m["status"], "text": text, "reply_markup": json.dumps(kb),
-          }).encode()
+          where = {"inline_message_id": m["im"]} if m.get("im") else {"chat_id": m["chat"], "message_id": m["status"]}
+          data = urllib.parse.urlencode(dict(where, text=text, reply_markup=json.dumps(kb))).encode()
           try:
               urllib.request.urlopen("https://api.telegram.org/bot" + os.environ["BOT_TOKEN"] + "/editMessageText", data, timeout=20)
           except Exception:
@@ -2458,7 +2921,7 @@ jobs:
                   job = os.environ["JOB"].strip()
                   raw = base64.urlsafe_b64decode(job + "=" * (-len(job) % 4))
                   d = json.loads(AESGCM(key).decrypt(raw[:12], raw[12:], None))
-                  m = {"chat": str(d.get("c", "")), "status": str(d.get("s", "") or ""),
+                  m = {"chat": str(d.get("c", "")), "status": str(d.get("s", "") or ""), "im": str(d.get("im", "") or ""),
                        "cb": str(d.get("cb", "") or ""), "id": str(d.get("id", "") or ""), "jt": str(d.get("jt", "") or ""),
                        "nb": bool(d.get("nb"))}
               except Exception:
@@ -2475,15 +2938,14 @@ jobs:
                   cancelled = bool(json.load(urllib.request.urlopen(req, timeout=20)).get("cancelled"))
               except Exception:
                   pass
-          if not m.get("status"):
+          if not (m.get("status") or m.get("im")):
               raise SystemExit
           retry = bool(m.get("cb") and m.get("id")) and not cancelled and not m.get("nb")
           text = "Cancelled\nThe download was stopped." if cancelled else (
               "Something went wrong\nReason: The download stopped unexpectedly.\nNext step: Try again.")
           kb = {"inline_keyboard": [[{"text": "Retry", "callback_data": "r:" + m["id"]}]] if retry else []}
-          data = urllib.parse.urlencode({
-              "chat_id": m["chat"], "message_id": m["status"], "text": text, "reply_markup": json.dumps(kb),
-          }).encode()
+          where = {"inline_message_id": m["im"]} if m.get("im") else {"chat_id": m["chat"], "message_id": m["status"]}
+          data = urllib.parse.urlencode(dict(where, text=text, reply_markup=json.dumps(kb))).encode()
           try:
               urllib.request.urlopen("https://api.telegram.org/bot" + os.environ["BOT_TOKEN"] + "/editMessageText", data, timeout=20)
           except Exception:
