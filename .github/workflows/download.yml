@@ -6,6 +6,8 @@ run-name: Download
 #   UPDATE_EVERY_DAYS days, not on every run. If yt-dlp fails with the cached version it updates itself once.
 # - To force a fresh tool install right now: change "tools-v2" in the cache key below to "tools-v3"
 #   (or delete the cache under Actions -> Caches).
+# - A message "PRIXT<link>" (word PRIXT right before the link) lets the bot try a site that is not on the list:
+#   yt-dlp first (browser-like request), then the page reader. Only public internet addresses are allowed.
 # - To add a site: edit the "SUPPORTED SITES" block inside the Python script below (and SITES in worker.js).
 # - All texts the bot sends are in the "Bot texts" block (dict T) of the script below. Keep them emoji-free.
 # - Optional secrets: TG_API_ID + TG_API_HASH (files over 50 MB), YTDLP_COOKIES (Netscape cookies.txt),
@@ -208,6 +210,7 @@ jobs:
           CHAT = os.environ.get("CHAT_ID", "").strip()
           THREAD = os.environ.get("THREAD_ID", "").strip()
           STATUS = os.environ.get("STATUS_ID", "").strip()
+          IMP = False   # "PRIXT<link>" job: any public site is allowed and files are fetched with a browser-like request first
           IM = ""   # inline_message_id: set when the result goes into an inline message (the user typed @bot in some chat)
           QUALITY = (os.environ.get("QUALITY", "H").strip().upper() or "H")[:1]
           SHOW_SRC = True
@@ -259,7 +262,7 @@ jobs:
           # ============================================================================
           SITES = [
               "instagram.com", "tiktok.com", "twitter.com", "x.com", "reddit.com", "redd.it", "pin.it",
-              "youtube.com", "youtu.be", "pornhub.com", "pimpbunny.com",
+              "youtube.com", "youtu.be", "pimpbunny.com",
           ]
           # pinterest.* with any country domain is matched separately below.
           # ============================================================================
@@ -295,35 +298,33 @@ jobs:
               "link_expire": "Direct links expire after a while.",
           }
 
-          # Every error the user can see has the same shape:
-          #   Title / Reason: ... / Next step: ...        (key -> title, reason, next step, retry button?)
+          # Every error the user can see has the same shape: a title line, then one line with the reason and the
+          # next step (key -> title, reason, next step, retry button?)
           ERR = {
-              "unsupported": ("Link not supported", "This site isn't supported.", "Send a link from a supported site. See /help.", False),
-              "verify": ("Download failed", "The site asked this server to prove it is not a bot.", "Try again in a few minutes.", True),
-              "limited": ("Download failed", "The site is limiting requests right now.", "Try again in a few minutes.", True),
-              "login": ("Download failed", "The post may be private, age-restricted or need a login.", "Make sure the post is public, then send the link again.", False),
+              "unsupported": ("Link not supported", "See /help for supported sites.", None, False),
+              "verify": ("Download failed", "The site is blocking this server.", "Try again later.", True),
+              "limited": ("Download failed", "The site is limiting requests.", "Try again later.", True),
+              "login": ("Download failed", "The post may be private or need a login.", None, False),
               "gone": ("Download failed", "The post was deleted or is unavailable.", None, False),
-              "geo": ("Download failed", "The content isn't available in this server's region.", None, False),
-              "nomedia": ("Download failed", "No downloadable media was found in this link.", "Check the link and try again.", False),
-              "unknown": ("Download failed", "Something unexpected went wrong.", "Try again. If it keeps failing, contact the bot owner.", True),
-              "toobig": ("File too large", "The file exceeds Telegram's size limit even in the lowest quality.", None, False),
-              "toobig_botapi": ("File too large", "The file is over 50 MB and uploads are set to Bot API only.", "Set Upload to Auto in /setting.", False),
-              "nobig": ("File too large", "The file is over 50 MB and large-file upload isn't enabled on this bot.", None, False),
-              "toolong": ("Video too long", "Videos longer than %d minutes aren't supported.", None, False),
-              "over2gb": ("File too large", "The file is over Telegram's 2 GB limit.", None, False),
-              "send": ("Upload failed", "Telegram didn't accept the file.", "Try again.", True),
-              "bigfail": ("Upload failed", "The large-file upload didn't complete.", "Try again.", True),
-              "bigunavail": ("Upload failed", "Large-file upload is unavailable right now.", "Try again later.", True),
-              "crash": ("Something went wrong", "The download stopped unexpectedly.", "Try again.", True),
+              "geo": ("Download failed", "Not available in this server's region.", None, False),
+              "nomedia": ("Download failed", "No downloadable media found in this link.", None, False),
+              "unknown": ("Download failed", "Something went wrong.", "Try again.", True),
+              "toobig": ("File too large", "Over Telegram's limit even at the lowest quality.", None, False),
+              "toobig_botapi": ("File too large", "Over 50 MB.", "Set Upload to Auto in /setting.", False),
+              "nobig": ("File too large", "Over 50 MB and large uploads aren't enabled.", None, False),
+              "toolong": ("Video too long", "The limit is %d minutes.", None, False),
+              "over2gb": ("File too large", "Over Telegram's 2 GB limit.", None, False),
+              "send": ("Upload failed", "Telegram rejected the file.", "Try again.", True),
+              "bigfail": ("Upload failed", "The large upload didn't complete.", "Try again.", True),
+              "bigunavail": ("Upload failed", "Large uploads are unavailable.", "Try again later.", True),
+              "crash": ("Something went wrong", "The download stopped.", "Try again.", True),
           }
 
 
           def err_text(key, *args):
               title, reason, step, _ = ERR[key]
-              lines = [title, "Reason: " + (reason % args if args else reason)]
-              if step:
-                  lines.append("Next step: " + step)
-              return "\n".join(lines)
+              body = reason % args if args else reason
+              return title + "\n" + body + ((" " + step) if step else "")
 
 
           def err_retry(key):
@@ -735,7 +736,7 @@ jobs:
 
           # ---------- Job payload ----------
           def load_job():
-              global URL, CHAT, THREAD, STATUS, QUALITY, SHOW_SRC, SPOILER, UP, MODE, IM
+              global URL, CHAT, THREAD, STATUS, QUALITY, SHOW_SRC, SPOILER, UP, MODE, IM, IMP
               global CB, JOB_ID, JOB_TOKEN, ATTEMPT, PROG_INT, HB_EVERY, NB, RP
               if JOB:
                   try:
@@ -753,6 +754,7 @@ jobs:
                       up = str(d.get("up", "a"))[:1]
                       UP = up if up in ("a", "b", "m") else "a"
                       MODE = "link" if d.get("m") == "link" else "download"
+                      IMP = bool(d.get("imp"))
                       jid = str(d.get("id", "") or "")
                       cb = str(d.get("cb", "") or "").strip()
                       if re.fullmatch(r"[A-Za-z0-9_-]{6,24}", jid) and cb.startswith("https://"):
@@ -1175,7 +1177,7 @@ jobs:
               """Stream a URL to disk while updating the progress bar. Returns True on success.
               A plain request goes first; when the site refuses it (403, a challenge page, a dropped connection) the same
               download is repeated with a real browser's TLS fingerprint and the cookies the page set."""
-              for impersonate in (False, True):
+              for impersonate in ((True, False) if IMP else (False, True)):
                   res = _fetch_once(url, path, label, image_only, video, referer, use_proxy, impersonate)
                   if res != "retry":
                       return res is True
@@ -2701,7 +2703,9 @@ jobs:
           def main():
               load_job()
               if not ALLOWED.match(URL):
-                  fail_key("unsupported")
+                  # PRIXT jobs may use any site, but only a public one (never localhost, a private network or the metadata service)
+                  if not (IMP and re.match(r"https?://", URL, re.I) and host_is_public(host_of(URL))):
+                      fail_key("unsupported")
               os.makedirs("out", exist_ok=True)
               start_heartbeat()
               setup_cookies()
