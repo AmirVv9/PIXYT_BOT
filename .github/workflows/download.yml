@@ -262,7 +262,7 @@ jobs:
           # ============================================================================
           SITES = [
               "instagram.com", "tiktok.com", "twitter.com", "x.com", "reddit.com", "redd.it", "pin.it",
-              "youtube.com", "youtu.be", "pornhub.com", "pimpbunny.com",
+              "youtube.com", "youtu.be", "pimpbunny.com",
           ]
           # pinterest.* with any country domain is matched separately below.
           # ============================================================================
@@ -2019,8 +2019,18 @@ jobs:
                           data["duration"] = str(dur)
                       if w and h:
                           data["width"], data["height"] = str(w), str(h)
-                  with open(path, "rb") as fh:
-                      j = api_post(m, data, {fld: fh}, 300)
+                  th = make_thumb(path) if m == "sendVideo" else None
+                  thfh = open(th, "rb") if th else None
+                  try:
+                      with open(path, "rb") as fh:
+                          files = {fld: fh}
+                          if thfh:
+                              files["thumb_file"] = thfh
+                              data["thumbnail"] = "attach://thumb_file"
+                          j = api_post(m, data, files, 300)
+                  finally:
+                      if thfh:
+                          thfh.close()
                   if j.get("ok"):
                       note_fid(j["result"])
                       return [j["result"]["message_id"]]
@@ -2042,6 +2052,10 @@ jobs:
                               item["duration"] = dur
                           if w and h:
                               item["width"], item["height"] = w, h
+                          th = make_thumb(p)
+                          if th:
+                              item["thumbnail"] = "attach://t%d" % i
+                              fhs["t%d" % i] = open(th, "rb")
                       if i == 0 and caption:
                           item["caption"], item["parse_mode"] = caption, "HTML"
                       media.append(item)
@@ -2102,20 +2116,83 @@ jobs:
 
 
           # ---------- MTProto upload (large files, up to about 2 GB) ----------
+          THUMB_VF = "scale='if(gt(iw,ih),min(320,iw),-2)':'if(gt(iw,ih),-2,min(320,ih))'"   # both sides at most 320 px
+
+
           def make_thumb(path):
+              """JPEG preview for Telegram. The Bot API wants both sides at most 320 px and the file under 200 KB."""
               t = path + ".thumb.jpg"
               for ss in ("1", "0"):
-                  try:
-                      r = subprocess.run(
-                          ["ffmpeg", "-y", "-loglevel", "error", "-ss", ss, "-i", path,
-                           "-frames:v", "1", "-vf", "scale=320:-2", t],
-                          capture_output=True, timeout=120, stdin=subprocess.DEVNULL,
-                      )
-                      if r.returncode == 0 and os.path.exists(t):
-                          return t
-                  except Exception:
-                      pass
+                  for q in ([], ["-q:v", "15"]):
+                      try:
+                          r = subprocess.run(
+                              ["ffmpeg", "-y", "-loglevel", "error", "-ss", ss, "-i", path,
+                               "-frames:v", "1", "-vf", THUMB_VF] + q + [t],
+                              capture_output=True, timeout=120, stdin=subprocess.DEVNULL,
+                          )
+                          if r.returncode == 0 and os.path.exists(t) and 0 < os.path.getsize(t) <= 190 * 1024:
+                              return t
+                      except Exception:
+                          pass
+              try:
+                  os.remove(t)
+              except OSError:
+                  pass
               return None
+
+
+          def moov_first(path):
+              """True when an mp4 keeps its index (moov) before the picture data, which is what lets Telegram read the first
+              frame and build the preview. Anything we can't read counts as fine, so such a file is left alone."""
+              try:
+                  total = os.path.getsize(path)
+                  pos = 0
+                  with open(path, "rb") as fh:
+                      for _ in range(64):
+                          fh.seek(pos)
+                          head = fh.read(16)
+                          if len(head) < 8:
+                              return True
+                          size, kind = int.from_bytes(head[:4], "big"), head[4:8]
+                          if size == 1 and len(head) >= 16:
+                              size = int.from_bytes(head[8:16], "big")
+                          elif size == 0:
+                              size = total - pos
+                          if kind == b"moov":
+                              return True
+                          if kind == b"mdat":
+                              return False
+                          if size < 8:
+                              return True
+                          pos += size
+              except Exception:
+                  return True
+              return True
+
+
+          def ensure_faststart(path):
+              """Move the index of an mp4 to the front without re-encoding (fast, no quality loss). On any problem the
+              original file is kept."""
+              if os.path.splitext(path)[1].lower() not in (".mp4", ".m4v", ".mov") or os.path.getsize(path) > 1024 * MB:
+                  return   # not an mp4, or so big that copying it again would cost too much time
+              if moov_first(path):
+                  return
+              tmp = path + ".fs.tmp"
+              try:
+                  r = subprocess.run(
+                      ["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmp],
+                      capture_output=True, timeout=600, stdin=subprocess.DEVNULL,
+                  )
+                  if r.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) >= os.path.getsize(path) * 0.9:
+                      os.replace(tmp, path)
+                      print("faststart: index moved to the front")
+                      return
+              except Exception as e:
+                  print("faststart failed:", type(e).__name__)
+              try:
+                  os.remove(tmp)
+              except OSError:
+                  pass
 
 
           def split_video(path):
@@ -2655,6 +2732,8 @@ jobs:
               candidates = [f for f in got[:MAX_ITEMS] if valid_media(f)]
               if not candidates:
                   fail_key("nomedia")
+              for f in candidates:
+                  ensure_faststart(f)
 
               cap = Caption(source_caption())
 
