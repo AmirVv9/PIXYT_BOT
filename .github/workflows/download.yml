@@ -6,6 +6,7 @@ run-name: Download
 #   UPDATE_EVERY_DAYS days, not on every run. If yt-dlp fails with the cached version it updates itself once.
 # - To force a fresh tool install right now: change "tools-v2" in the cache key below to "tools-v3"
 #   (or delete the cache under Actions -> Caches).
+# - "/gif <link>": videos are sent as Telegram GIFs (sound removed, H.264 mp4, sent as an animation).
 # - A message "PRIXT<link>" (word PRIXT right before the link) lets the bot try a site that is not on the list:
 #   yt-dlp first (browser-like request), then the page reader. Only public internet addresses are allowed.
 # - To add a site: edit the "SUPPORTED SITES" block inside the Python script below (and SITES in worker.js).
@@ -210,6 +211,7 @@ jobs:
           CHAT = os.environ.get("CHAT_ID", "").strip()
           THREAD = os.environ.get("THREAD_ID", "").strip()
           STATUS = os.environ.get("STATUS_ID", "").strip()
+          GIF = False   # "/gif" job: videos are sent as Telegram GIFs (silent, looping)
           IMP = False   # "PRIXT<link>" job: any public site is allowed and files are fetched with a browser-like request first
           IM = ""   # inline_message_id: set when the result goes into an inline message (the user typed @bot in some chat)
           QUALITY = (os.environ.get("QUALITY", "H").strip().upper() or "H")[:1]
@@ -316,6 +318,7 @@ jobs:
               "over2gb": ("File too large", "Over Telegram's 2 GB limit.", None, False),
               "send": ("Upload failed", "Telegram rejected the file.", "Try again.", True),
               "bigfail": ("Upload failed", "The large upload didn't complete.", "Try again.", True),
+              "mtflood": ("Upload failed", "Telegram is limiting large uploads. Try again in %s.", None, True),
               "bigunavail": ("Upload failed", "Large uploads are unavailable.", "Try again later.", True),
               "crash": ("Something went wrong", "The download stopped.", "Try again.", True),
           }
@@ -736,7 +739,7 @@ jobs:
 
           # ---------- Job payload ----------
           def load_job():
-              global URL, CHAT, THREAD, STATUS, QUALITY, SHOW_SRC, SPOILER, UP, MODE, IM, IMP
+              global URL, CHAT, THREAD, STATUS, QUALITY, SHOW_SRC, SPOILER, UP, MODE, IM, IMP, GIF
               global CB, JOB_ID, JOB_TOKEN, ATTEMPT, PROG_INT, HB_EVERY, NB, RP
               if JOB:
                   try:
@@ -755,6 +758,7 @@ jobs:
                       UP = up if up in ("a", "b", "m") else "a"
                       MODE = "link" if d.get("m") == "link" else "download"
                       IMP = bool(d.get("imp"))
+                      GIF = bool(d.get("gf")) and MODE != "link"
                       jid = str(d.get("id", "") or "")
                       cb = str(d.get("cb", "") or "").strip()
                       if re.fullmatch(r"[A-Za-z0-9_-]{6,24}", jid) and cb.startswith("https://"):
@@ -1958,7 +1962,84 @@ jobs:
               return (w + h) <= 10000 and max(w, h) <= 20 * min(w, h)
 
 
+          GIF_FILES = set()   # files that go out as a Telegram GIF
+
+
+          def video_codec(path):
+              """(codec, pixel format) of the first video stream, or ("", "")."""
+              try:
+                  r = subprocess.run(
+                      ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,pix_fmt",
+                       "-of", "csv=p=0", path],
+                      capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                  )
+                  parts = r.stdout.strip().split(",")
+                  return parts[0], (parts[1] if len(parts) > 1 else "")
+              except Exception:
+                  return "", ""
+
+
+          def to_gif(path):
+              """Telegram shows a GIF as a silent, looping video: H.264 in an mp4 without sound. Makes that file (the video is
+              copied when it already is H.264, otherwise it is re-encoded) and returns its path. On any problem the original
+              video is returned and goes out as a normal video."""
+              ext = os.path.splitext(path)[1].lower()
+              if ext not in VIDEO_EXT:
+                  return path   # photos and real .gif files are sent as they are
+              out = os.path.splitext(path)[0] + ".gif.mp4"
+              codec, pix = video_codec(path)
+              if codec == "h264" and pix == "yuv420p" and ext in (".mp4", ".m4v", ".mov"):
+                  vcodec = ["-c:v", "copy"]
+              else:
+                  vcodec = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+                            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]
+              try:
+                  r = subprocess.run(
+                      ["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-map", "0:v:0"] + vcodec +
+                      ["-an", "-movflags", "+faststart", "-f", "mp4", out],
+                      capture_output=True, timeout=900, stdin=subprocess.DEVNULL,
+                  )
+                  if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+                      os.remove(path)
+                      GIF_FILES.add(out)
+                      print("gif: made a silent %s file" % ("copy" if vcodec[1] == "copy" else "re-encoded"))
+                      return out
+                  print("gif: conversion failed, sending it as a video:", redact(r.stderr.decode("utf-8", "replace"))[:200])
+              except Exception as e:
+                  print("gif: conversion failed, sending it as a video:", type(e).__name__)
+              try:
+                  os.remove(out)
+              except OSError:
+                  pass
+              return path
+
+
+          def fmt_wait(seconds):
+              """776 -> '13 min', 45 -> '45 s', 3700 -> '1 h 2 min'."""
+              s = max(1, int(math.ceil(float(seconds))))
+              if s < 60:
+                  return "%d s" % s
+              minutes = (s + 59) // 60
+              if minutes < 60:
+                  return "%d min" % minutes
+              h, m = divmod(minutes, 60)
+              return "%d h %d min" % (h, m) if m else "%d h" % h
+
+
+          def flood_seconds(e):
+              """Seconds that Telegram asks us to wait (a Telethon FloodWait or slow-mode error), 0 for any other error."""
+              for err in (e, getattr(e, "__cause__", None)):
+                  if err is not None and type(err).__name__ in ("FloodWaitError", "FloodPremiumWaitError", "SlowModeWaitError", "FloodError"):
+                      try:
+                          return max(1, int(getattr(err, "seconds", 0) or 0))
+                      except (TypeError, ValueError):
+                          return 1
+              return 0
+
+
           def album_ok(path):
+              if path in GIF_FILES:
+                  return False   # a GIF cannot be part of an album
               ext = os.path.splitext(path)[1].lower()
               if ext in VIDEO_EXT:
                   return True
@@ -1996,7 +2077,10 @@ jobs:
           def api_send_one(path, caption):
               """Returns the list of message ids that were created ([] on failure)."""
               ext = os.path.splitext(path)[1].lower()
-              if ext in VIDEO_EXT:
+              is_gif = path in GIF_FILES
+              if is_gif:
+                  method, field = "sendAnimation", "animation"
+              elif ext in VIDEO_EXT:
                   method, field = "sendVideo", "video"
               elif ext == ".gif":
                   method, field = "sendAnimation", "animation"
@@ -2004,7 +2088,7 @@ jobs:
                   method, field = "sendPhoto", "photo"
               else:
                   method, field = "sendDocument", "document"
-              attempts = [(method, field)] + ([("sendDocument", "document")] if method != "sendDocument" else [])
+              attempts = [(method, field)] + ([("sendVideo", "video")] if is_gif else []) + ([("sendDocument", "document")] if method != "sendDocument" else [])
               for m, fld in attempts:
                   data = {"chat_id": CHAT}
                   data.update(thread_args())
@@ -2012,14 +2096,16 @@ jobs:
                       data["caption"], data["parse_mode"] = caption, "HTML"
                   if m in ("sendVideo", "sendPhoto", "sendAnimation") and SPOILER:
                       data["has_spoiler"] = "true"
-                  if m == "sendVideo":
-                      data["supports_streaming"] = "true"
+                  with_meta = m == "sendVideo" or (m == "sendAnimation" and is_gif)
+                  if with_meta:
+                      if m == "sendVideo":
+                          data["supports_streaming"] = "true"
                       dur, w, h = probe(path)
                       if dur:
                           data["duration"] = str(dur)
                       if w and h:
                           data["width"], data["height"] = str(w), str(h)
-                  th = make_thumb(path) if m == "sendVideo" else None
+                  th = make_thumb(path) if with_meta else None
                   thfh = open(th, "rb") if th else None
                   try:
                       with open(path, "rb") as fh:
@@ -2391,8 +2477,8 @@ jobs:
               """Builds the same media object send_file would build, with the spoiler flag set, so that it can be passed to
               send_file as ready-made media. `handle` is the finished upload (or None: then the file is uploaded here)."""
               import mimetypes
-              from telethon.tl.types import (DocumentAttributeFilename, DocumentAttributeVideo, InputMediaUploadedDocument,
-                                             InputMediaUploadedPhoto)
+              from telethon.tl.types import (DocumentAttributeAnimated, DocumentAttributeFilename, DocumentAttributeVideo,
+                                             InputMediaUploadedDocument, InputMediaUploadedPhoto)
               if handle is None:
                   handle = await client.upload_file(path, progress_callback=cb)
               if kind == "photo":
@@ -2400,6 +2486,8 @@ jobs:
               dur, w, h = probe(path)
               attrs = [DocumentAttributeVideo(duration=dur, w=w, h=h, supports_streaming=True),
                        DocumentAttributeFilename(file_name=os.path.basename(path))]
+              if path in GIF_FILES:
+                  attrs.append(DocumentAttributeAnimated())
               thumb_handle = None
               thumb = make_thumb(path)
               if thumb:
@@ -2420,13 +2508,15 @@ jobs:
 
           async def mt_send_one(client, peer, path, label, cap):
               """Send one file over MTProto. Returns the list of created message ids ([] on failure)."""
-              from telethon.tl.types import DocumentAttributeVideo
+              from telethon.tl.types import DocumentAttributeAnimated, DocumentAttributeVideo
               loop = asyncio.get_running_loop()
               ext = os.path.splitext(path)[1].lower()
               kwargs = {}
               if ext in VIDEO_EXT:
                   dur, w, h = probe(path)
                   kwargs["attributes"] = [DocumentAttributeVideo(duration=dur, w=w, h=h, supports_streaming=True)]
+                  if path in GIF_FILES:
+                      kwargs["attributes"].append(DocumentAttributeAnimated())
                   thumb = make_thumb(path)
                   if thumb:
                       kwargs["thumb"] = thumb
@@ -2552,7 +2642,8 @@ jobs:
                           except Exception as e:
                               print("mtproto send failed:", type(e).__name__, redact(str(e))[:300])
                               STATE["send_failed"] = True
-                              PROBLEMS.append(("bigfail",))
+                              wait = flood_seconds(e)
+                              PROBLEMS.append(("mtflood", fmt_wait(wait)) if wait else ("bigfail",))
                               continue
                           cap.done()
                           sent += 1
@@ -2732,8 +2823,11 @@ jobs:
               candidates = [f for f in got[:MAX_ITEMS] if valid_media(f)]
               if not candidates:
                   fail_key("nomedia")
+              if GIF:
+                  candidates = [to_gif(f) for f in candidates]
               for f in candidates:
-                  ensure_faststart(f)
+                  if f not in GIF_FILES:
+                      ensure_faststart(f)
 
               cap = Caption(source_caption())
 
@@ -2758,11 +2852,12 @@ jobs:
                   except Exception as e:
                       print("sending failed:", type(e).__name__, redact(str(e))[:300])
                       STATE["send_failed"] = True
-                      PROBLEMS.append(("bigfail",))
+                      wait = flood_seconds(e)
+                      PROBLEMS.append(("mtflood", fmt_wait(wait)) if wait else ("bigfail",))
 
               if sent == 0:
-                  key = PROBLEMS[-1][0] if PROBLEMS else "send"
-                  fail_key(key, code=1 if (STATE["send_failed"] or not PROBLEMS) else 0)
+                  last = PROBLEMS[-1] if PROBLEMS else ("send",)   # the error key and its values (like the wait time)
+                  fail_key(*last, code=1 if (STATE["send_failed"] or not PROBLEMS) else 0)
               clean = not PROBLEMS and sent == attempted
               notes = []
               if PROBLEMS:
