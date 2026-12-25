@@ -6,6 +6,9 @@ run-name: Download
 #   UPDATE_EVERY_DAYS days, not on every run. If yt-dlp fails with the cached version it updates itself once.
 # - To force a fresh tool install right now: change "tools-v2" in the cache key below to "tools-v3"
 #   (or delete the cache under Actions -> Caches).
+# - Quality Control (a chat setting): for the sites switched on, the runner first lists the real qualities of the link as
+#   buttons in the status message and ends; the Worker starts a new job with the picked height (quality "R720") or audio.
+# - "/mp3 <link>": only the sound, as an mp3 with cleaned title/artist, album and year when known, and a square cover.
 # - "/gif <link>": videos are sent as Telegram GIFs (sound removed, H.264 mp4, sent as an animation).
 # - A message "PRIXT<link>" (word PRIXT right before the link) lets the bot try a site that is not on the list:
 #   yt-dlp first (browser-like request), then the page reader. Only public internet addresses are allowed.
@@ -212,6 +215,9 @@ jobs:
           THREAD = os.environ.get("THREAD_ID", "").strip()
           STATUS = os.environ.get("STATUS_ID", "").strip()
           GIF = False   # "/gif" job: videos are sent as Telegram GIFs (silent, looping)
+          ASK = False   # Quality Control job: show the quality buttons first, download after the pick
+          AUDIO = False   # "/mp3" job: only the sound, as an mp3 with tags and a cover
+          QCAP = None   # exact height picked in the quality menu (the quality "R720")
           IMP = False   # "PRIXT<link>" job: any public site is allowed and files are fetched with a browser-like request first
           IM = ""   # inline_message_id: set when the result goes into an inline message (the user typed @bot in some chat)
           QUALITY = (os.environ.get("QUALITY", "H").strip().upper() or "H")[:1]
@@ -278,6 +284,8 @@ jobs:
           T = {
               "download": "Downloading",
               "merge": "Merging audio and video",
+              "pick": "Choose a quality",
+              "convert": "Converting the audio",
               "upload": "Uploading",
               "lower": "File is large, trying a lower quality",
               "update": "Updating the downloader",
@@ -739,7 +747,7 @@ jobs:
 
           # ---------- Job payload ----------
           def load_job():
-              global URL, CHAT, THREAD, STATUS, QUALITY, SHOW_SRC, SPOILER, UP, MODE, IM, IMP, GIF
+              global URL, CHAT, THREAD, STATUS, QUALITY, SHOW_SRC, SPOILER, UP, MODE, IM, IMP, GIF, ASK, AUDIO, QCAP
               global CB, JOB_ID, JOB_TOKEN, ATTEMPT, PROG_INT, HB_EVERY, NB, RP
               if JOB:
                   try:
@@ -751,7 +759,9 @@ jobs:
                       CHAT = str(d.get("c", "")).strip()
                       THREAD = str(d.get("t", "") or "").strip()
                       STATUS = str(d.get("s", "") or "").strip()
-                      QUALITY = (str(d.get("q", "H")).upper() or "H")[:1]
+                      qs = str(d.get("q", "H")).upper() or "H"
+                      QCAP = int(qs[1:]) if re.fullmatch(r"R\d{3,4}", qs) else None
+                      QUALITY = "H" if QCAP else qs[:1]
                       SHOW_SRC = bool(d.get("n", 1))
                       SPOILER = bool(d.get("sp", 1))
                       up = str(d.get("up", "a"))[:1]
@@ -759,6 +769,8 @@ jobs:
                       MODE = "link" if d.get("m") == "link" else "download"
                       IMP = bool(d.get("imp"))
                       GIF = bool(d.get("gf")) and MODE != "link"
+                      ASK = bool(d.get("ask")) and MODE != "link"
+                      AUDIO = bool(d.get("am")) and MODE != "link"
                       jid = str(d.get("id", "") or "")
                       cb = str(d.get("cb", "") or "").strip()
                       if re.fullmatch(r"[A-Za-z0-9_-]{6,24}", jid) and cb.startswith("https://"):
@@ -869,11 +881,22 @@ jobs:
 
 
           def clear_out():
-              for f in glob.glob("out/*"):
+              for f in glob.glob("out/*") + glob.glob("meta/*"):
                   try:
                       os.remove(f)
                   except OSError:
                       pass
+
+
+          def ladder():
+              """The heights to try, best first: the exact pick of the quality menu, or the chosen quality and below."""
+              if QCAP:
+                  return [QCAP] + [c for c in LADDER[1:] if c < QCAP]
+              return LADDER[START.get(QUALITY, 0):]
+
+
+          def first_cap():
+              return ladder()[0]
 
 
           def sort_for(cap):
@@ -965,9 +988,15 @@ jobs:
                   "--restrict-filenames", "--newline", "-N", "8", "--fragment-retries", "5",
                   "--max-filesize", str(limit),
                   "--progress-template", "download:" + PRG,
-                  "--playlist-items", "1:%d" % MAX_ITEMS, "-S", sort, "--merge-output-format", "mp4",
-                  "-o", "out/%s%%(autonumber)s.%%(ext)s" % prefix,
               ]
+              if AUDIO:
+                  # the sound only, plus what is needed for clean tags and a cover (kept in meta/, away from the media files)
+                  cmd += ["--playlist-items", "1:1", "-f", "ba/b", "--write-info-json", "--write-thumbnail",
+                          "--convert-thumbnails", "jpg", "-o", "out/%s%%(autonumber)s.%%(ext)s" % prefix,
+                          "-o", "infojson:meta/i%(autonumber)s", "-o", "thumbnail:meta/t%(autonumber)s"]
+              else:
+                  cmd += ["--playlist-items", "1:%d" % MAX_ITEMS, "-S", sort, "--merge-output-format", "mp4",
+                          "-o", "out/%s%%(autonumber)s.%%(ext)s" % prefix]
               if is_youtube(target):
                   cmd += ["--match-filter", "!is_live & duration<=?%d" % (YT_MAX_MIN * 60)]
               cmd += ["--", target]
@@ -1054,7 +1083,7 @@ jobs:
               """Try qualities from the requested one downwards.
               Returns (files, last error, {"oversize": bool, "filtered": bool})."""
               got, err, big_seen = [], "", False
-              for cap in LADDER[START.get(QUALITY, 0):]:
+              for cap in ladder():
                   clear_out()
                   r = ytdlp(sort_for(cap), limit, use_proxy=use_proxy)
                   err = r["err"]
@@ -1809,7 +1838,7 @@ jobs:
                   for mm in re.finditer(pat, page, re.I):
                       add(mm.group(1) if mm.groups() else mm.group(0))
 
-              cap = LADDER[START.get(QUALITY, 0)]
+              cap = first_cap()
 
               def height_of(u):
                   if u in height:
@@ -1874,7 +1903,7 @@ jobs:
               kind, ref = it.get("kind"), it.get("referer")
               if kind == "stream":
                   prefix = "i%03d_" % idx
-                  ytdlp(sort_for(LADDER[START.get(QUALITY, 0)]), size_limit(), url=it["url"], referer=ref,
+                  ytdlp(sort_for(first_cap()), size_limit(), url=it["url"], referer=ref,
                         use_proxy=use_proxy, prefix=prefix)
                   return [f for f in files() if os.path.basename(f).startswith(prefix)]
               ext = os.path.splitext(urlparse(it["url"]).path)[1].lower()
@@ -1887,7 +1916,7 @@ jobs:
                       # Last resort for a direct video link: yt-dlp downloads it with its own browser impersonation,
                       # redirect handling and the referer (what a plain request is often refused for).
                       prefix = "i%03d_" % idx
-                      ytdlp(sort_for(LADDER[START.get(QUALITY, 0)]), size_limit(), url=it["url"], referer=ref,
+                      ytdlp(sort_for(first_cap()), size_limit(), url=it["url"], referer=ref,
                             use_proxy=use_proxy, prefix=prefix)
                       return [f for f in files() if os.path.basename(f).startswith(prefix)]
                   return []
@@ -1960,6 +1989,194 @@ jobs:
               if not w or not h:
                   return True   # unknown: let Telegram decide (a failed photo falls back to a document)
               return (w + h) <= 10000 and max(w, h) <= 20 * min(w, h)
+
+
+          def fmt_size(f, dur):
+              """Approximate size in bytes of one yt-dlp format, or None."""
+              if not isinstance(f, dict):
+                  return None
+              n = f.get("filesize") or f.get("filesize_approx")
+              if not n and f.get("tbr") and dur:
+                  n = f["tbr"] * 1000 / 8 * dur
+              return int(n) if n else None
+
+
+          def fmt_mb(n):
+              return ("%d MB" % max(1, round(n / 1048576))) if n else ""
+
+
+          def probe_info():
+              """What yt-dlp knows about the link (nothing is downloaded). {} when it can't be read or the link has several items."""
+              try:
+                  r = subprocess.run(base_cmd(URL, False, None) + ["-J", "--no-playlist", "--no-warnings", "--", URL],
+                                     capture_output=True, text=True, errors="replace", timeout=120, stdin=subprocess.DEVNULL)
+                  info = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else {}
+              except Exception as e:
+                  print("quality menu: could not read the link:", type(e).__name__)
+                  return {}
+              if isinstance(info, dict) and info.get("entries") is not None:
+                  items = [x for x in info["entries"] if x]
+                  if len(items) != 1:
+                      return {}
+                  info = items[0]
+              return info if isinstance(info, dict) else {}
+
+
+          def quality_options(info):
+              """[(height, approximate bytes or None)], best first: the heights that really exist (H.264 ones when there are any,
+              because that is what the bot sends), at most six."""
+              dur = info.get("duration") or 0
+              fm = [f for f in (info.get("formats") or []) if isinstance(f, dict)]
+              vid = [f for f in fm if f.get("vcodec") not in (None, "none") and (f.get("height") or 0) >= 144]
+              h264 = [f for f in vid if str(f.get("vcodec") or "").lower().startswith(("avc", "h264"))]
+              pool = h264 or vid
+              aud = [f for f in fm if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")]
+              best_audio = max(aud, key=lambda f: f.get("abr") or f.get("tbr") or 0, default=None)
+              audio_size = fmt_size(best_audio, dur) or 0
+              out = []
+              for h in sorted({int(f["height"]) for f in pool}, reverse=True):
+                  best = max((f for f in pool if int(f["height"]) == h), key=lambda f: f.get("tbr") or 0)
+                  size = fmt_size(best, dur)
+                  muxed = best.get("acodec") not in (None, "none")
+                  out.append((h, (size + (0 if muxed else audio_size)) if size else None))
+              return out[:6]
+
+
+          def ask_quality():
+              """Quality Control: put the quality buttons in the status message. True when they are up (the job then ends, the pick
+              starts a new one). Anything unusual (nothing to choose, link not readable, message gone) returns False and the
+              download simply goes ahead in the default quality."""
+              if not (CB and JOB_ID and not NB and STATUS and not IM):
+                  return False
+              opts = quality_options(probe_info())
+              if len(opts) < 2:
+                  print("quality menu: nothing to choose, downloading")
+                  return False
+              rows, row = [], []
+              for h, size in opts:
+                  row.append({"text": "%dp" % h + (" - " + fmt_mb(size) if size else ""), "callback_data": "qp:%s:%d" % (JOB_ID, h)})
+                  if len(row) == 2:
+                      rows.append(row)
+                      row = []
+              if row:
+                  rows.append(row)
+              rows.append([{"text": "Audio only (MP3)", "callback_data": "qp:%s:a" % JOB_ID}])
+              rows.append([{"text": "Cancel", "callback_data": "qx:%s" % JOB_ID}])
+              r = tg("editMessageText", timeout=15, text=T["pick"], reply_markup=json.dumps({"inline_keyboard": rows}), **status_target())
+              if r.get("ok"):
+                  status.frozen = True   # no more progress edits over the menu
+                  return True
+              print("quality menu: could not show it:", str(r.get("description", ""))[:100])
+              return False
+
+
+          # ---------- /mp3: clean tags and a cover ----------
+          AUDIO_META = {}   # mp3 path -> {"t": title, "p": performer, "d": seconds, "thumb": small cover jpg or None}
+          NOISE = (r"official|lyrics?|lyric video|audio|video|music video|visuali[sz]er|hd|hq|4k|8k|remaster(?:ed)?(?: \d{4})?|"
+                   r"explicit|clip officiel|full song|mv|m/v|video oficial|oficial")
+          TAIL_NOISE = (r"\s+[-\u2013\u2014|]\s*(?:official\s+)?(?:music\s+)?(?:lyrics?(?:\s+video)?|audio|video|visuali[sz]er|video clip)\s*$"
+                        r"|\s*\|\s*(?:official\s+)?(?:music\s+)?(?:lyrics?(?:\s+video)?|audio|video|visuali[sz]er)\s*$")
+
+
+          def strip_noise(t):
+              """'Artist - Song (Official Video) [HD]' -> 'Artist - Song'. Brackets such as (feat. X) or (Remix) are kept."""
+              t = re.sub(r"\s*[\(\[\{][^\)\]\}]*\b(?:%s)\b[^\)\]\}]*[\)\]\}]" % NOISE, "", t, flags=re.I)
+              t = re.sub(TAIL_NOISE, "", t, flags=re.I)
+              return re.sub(r"\s+", " ", t).strip(" -\u2013\u2014|")
+
+
+          def music_tags(info):
+              """(title, performer, album, year) from what yt-dlp knows. YouTube Music and TikTok give real track data; for an ordinary
+              video the title is cleaned and split into 'Artist - Song'."""
+              def s(v):
+                  return str(v).strip() if v else ""
+              artists = info.get("artists")
+              artist = s(info.get("artist")) or (", ".join(str(a) for a in artists if a) if isinstance(artists, list) else "") or s(info.get("creator"))
+              up = re.sub(r"\s*-\s*Topic$", "", s(info.get("uploader") or info.get("channel")))
+              up = re.sub(r"(?i)\s*vevo$", "", up).strip()
+              year = s(info.get("release_year")) or s(info.get("upload_date"))[:4]
+              year = year if re.fullmatch(r"\d{4}", year) else ""
+              track = s(info.get("track"))
+              if track:
+                  title, performer = strip_noise(track), artist or up
+              else:
+                  title, performer = strip_noise(s(info.get("title"))), artist
+                  m = re.match(r"^(.{1,80}?)\s[-\u2013\u2014]\s(.+)$", title)
+                  if m and (not performer or m.group(1).strip().lower() == performer.lower()):
+                      performer, title = m.group(1).strip(), m.group(2).strip()
+                  if not performer:
+                      performer = up
+              return (title or "Audio")[:100], performer[:100], s(info.get("album"))[:100], year
+
+
+          def meta_for(path):
+              """(info, cover jpg) that yt-dlp saved for this download in meta/, or ({}, None)."""
+              m = re.search(r"(\d{5})\.[A-Za-z0-9]+$", os.path.basename(path))
+              if not m:
+                  return {}, None
+              n, info, cover = m.group(1), {}, None
+              try:
+                  with open("meta/i%s.info.json" % n, encoding="utf-8") as fh:
+                      info = json.load(fh)
+              except Exception:
+                  pass
+              for ext in ("jpg", "jpeg", "png", "webp"):
+                  if os.path.exists("meta/t%s.%s" % (n, ext)):
+                      cover = "meta/t%s.%s" % (n, ext)
+                      break
+              return (info if isinstance(info, dict) else {}), cover
+
+
+          def make_cover(src):
+              """(600 px square for the tags, 320 px square under 200 KB for Telegram), centre-cropped from the video thumbnail."""
+              os.makedirs("meta", exist_ok=True)
+              big, small = "meta/cover.jpg", "meta/cover_small.jpg"
+              for dst, size, q in ((big, 600, "3"), (small, 320, "5")):
+                  try:
+                      r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-vf",
+                                          "crop='min(iw,ih)':'min(iw,ih)',scale=%d:%d" % (size, size), "-frames:v", "1", "-q:v", q, dst],
+                                         capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
+                      if r.returncode != 0 or not os.path.exists(dst):
+                          return None, None
+                  except Exception:
+                      return None, None
+              return big, (small if os.path.getsize(small) <= 190 * 1024 else None)
+
+
+          def to_mp3(path):
+              """The sound of a download as an mp3 with clean title/artist tags and the cover. Returns the path to send; on any problem
+              the downloaded file is returned as it is."""
+              info, thumb = meta_for(path)
+              title, performer, album, year = music_tags(info)
+              big, small = make_cover(thumb) if thumb else (None, None)
+              name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", ("%s - %s" % (performer, title)) if performer else title).strip()[:100] or "audio"
+              out, i = "out/%s.mp3" % name, 1
+              while os.path.exists(out):
+                  i += 1
+                  out = "out/%s (%d).mp3" % (name, i)
+              cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", path] + (["-i", big] if big else [])
+              cmd += ["-map", "0:a:0"] + (["-map", "1:v:0"] if big else []) + ["-map_metadata", "-1", "-c:a", "libmp3lame", "-q:a", "2"]
+              if big:
+                  cmd += ["-c:v", "copy", "-id3v2_version", "3", "-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)"]
+              for k, v in (("title", title), ("artist", performer), ("album", album), ("date", year)):
+                  if v:
+                      cmd += ["-metadata", "%s=%s" % (k, v)]
+              try:
+                  r = subprocess.run(cmd + [out], capture_output=True, timeout=1800, stdin=subprocess.DEVNULL)
+                  if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+                      os.remove(path)
+                      dur = probe(out)[0]
+                      AUDIO_META[out] = {"t": title, "p": performer, "d": dur, "thumb": small}
+                      print("mp3: tags %s, cover %s" % ("from track data" if info.get("track") else "from the title", "yes" if big else "no"))
+                      return out
+                  print("mp3: conversion failed, sending the audio as it is:", redact(r.stderr.decode("utf-8", "replace"))[:200])
+              except Exception as e:
+                  print("mp3: conversion failed, sending the audio as it is:", type(e).__name__)
+              try:
+                  os.remove(out)
+              except OSError:
+                  pass
+              return path
 
 
           GIF_FILES = set()   # files that go out as a Telegram GIF
@@ -2038,8 +2255,8 @@ jobs:
 
 
           def album_ok(path):
-              if path in GIF_FILES:
-                  return False   # a GIF cannot be part of an album
+              if path in GIF_FILES or path in AUDIO_META:
+                  return False   # a GIF or an audio file cannot be part of an album
               ext = os.path.splitext(path)[1].lower()
               if ext in VIDEO_EXT:
                   return True
@@ -2078,8 +2295,11 @@ jobs:
               """Returns the list of message ids that were created ([] on failure)."""
               ext = os.path.splitext(path)[1].lower()
               is_gif = path in GIF_FILES
+              is_audio = path in AUDIO_META
               if is_gif:
                   method, field = "sendAnimation", "animation"
+              elif is_audio:
+                  method, field = "sendAudio", "audio"
               elif ext in VIDEO_EXT:
                   method, field = "sendVideo", "video"
               elif ext == ".gif":
@@ -2096,6 +2316,14 @@ jobs:
                       data["caption"], data["parse_mode"] = caption, "HTML"
                   if m in ("sendVideo", "sendPhoto", "sendAnimation") and SPOILER:
                       data["has_spoiler"] = "true"
+                  if m == "sendAudio":
+                      am = AUDIO_META[path]
+                      if am["t"]:
+                          data["title"] = am["t"]
+                      if am["p"]:
+                          data["performer"] = am["p"]
+                      if am["d"]:
+                          data["duration"] = str(am["d"])
                   with_meta = m == "sendVideo" or (m == "sendAnimation" and is_gif)
                   if with_meta:
                       if m == "sendVideo":
@@ -2105,7 +2333,7 @@ jobs:
                           data["duration"] = str(dur)
                       if w and h:
                           data["width"], data["height"] = str(w), str(h)
-                  th = make_thumb(path) if with_meta else None
+                  th = AUDIO_META[path]["thumb"] if m == "sendAudio" else (make_thumb(path) if with_meta else None)
                   thfh = open(th, "rb") if th else None
                   try:
                       with open(path, "rb") as fh:
@@ -2508,7 +2736,7 @@ jobs:
 
           async def mt_send_one(client, peer, path, label, cap):
               """Send one file over MTProto. Returns the list of created message ids ([] on failure)."""
-              from telethon.tl.types import DocumentAttributeAnimated, DocumentAttributeVideo
+              from telethon.tl.types import DocumentAttributeAnimated, DocumentAttributeAudio, DocumentAttributeVideo
               loop = asyncio.get_running_loop()
               ext = os.path.splitext(path)[1].lower()
               kwargs = {}
@@ -2520,6 +2748,11 @@ jobs:
                   thumb = make_thumb(path)
                   if thumb:
                       kwargs["thumb"] = thumb
+              elif path in AUDIO_META:
+                  am = AUDIO_META[path]
+                  kwargs["attributes"] = [DocumentAttributeAudio(duration=am["d"], title=am["t"] or None, performer=am["p"] or None)]
+                  if am["thumb"]:
+                      kwargs["thumb"] = am["thumb"]
               elif ext in PHOTO_EXT:
                   if os.path.getsize(path) > 10 * MB:
                       kwargs["force_document"] = True
@@ -2716,7 +2949,7 @@ jobs:
               """Ask yt-dlp for direct media URLs without downloading. Returns (items, error line)."""
               cmd = base_cmd(URL, use_proxy) + [
                   "-J", "--playlist-items", "1:%d" % MAX_ITEMS, "-f", "b[protocol^=http]/b/bv*+ba",
-                  "-S", sort_for(LADDER[START.get(QUALITY, 0)]), "--", URL,
+                  "-S", sort_for(first_cap()), "--", URL,
               ]
               try:
                   r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=240,
@@ -2810,6 +3043,11 @@ jobs:
 
 
           def run_download():
+              if ASK and not AUDIO and ask_quality():
+                  report_done(True, reason="asked")   # the menu is up; the pick starts a new job in the same message
+                  mark_done()
+                  print("Done: waiting for the quality choice")
+                  return
               limit = size_limit()
               got, last_err, fl = acquire(limit)
               if not got:
@@ -2823,10 +3061,13 @@ jobs:
               candidates = [f for f in got[:MAX_ITEMS] if valid_media(f)]
               if not candidates:
                   fail_key("nomedia")
-              if GIF:
+              if AUDIO:
+                  status.set(render(T["convert"]), force=True)
+                  candidates = [to_mp3(f) for f in candidates[:1]]   # the audio of the first item
+              elif GIF:
                   candidates = [to_gif(f) for f in candidates]
               for f in candidates:
-                  if f not in GIF_FILES:
+                  if f not in GIF_FILES and f not in AUDIO_META:
                       ensure_faststart(f)
 
               cap = Caption(source_caption())
