@@ -284,7 +284,7 @@ jobs:
           T = {
               "download": "Downloading",
               "merge": "Merging audio and video",
-              "pick": "Choose a quality",
+              "pick": "<b>Choose a quality from below</b>",
               "convert": "Converting the audio",
               "upload": "Uploading",
               "lower": "File is large, trying a lower quality",
@@ -295,10 +295,10 @@ jobs:
               "prep": "Preparing the upload",
               "left": "left",
               "source": "Source",
-              "cancelled": "Cancelled\nThe download was stopped.",
-              "partial": "Sent %d of %d files.\nThe rest could not be delivered.",
-              "split_note": "The file is over 2 GB, so it was sent in %d parts.",
-              "cut_note": "Only the first %d items of this post were sent.",
+              "cancelled": "<b>Cancelled</b>\nThe download was stopped.",
+              "partial": "<b>Sent %d of %d files</b>\nThe rest could not be delivered.",
+              "split_note": "The file is over <b>2 GB</b>, so it was sent in <b>%d</b> parts.",
+              "cut_note": "Only the first <b>%d</b> items of this post were sent.",
               "link_one": "Direct link",
               "link_many": "Direct link %d/%d",
               "link_video": "Video: ",
@@ -335,7 +335,7 @@ jobs:
           def err_text(key, *args):
               title, reason, step, _ = ERR[key]
               body = reason % args if args else reason
-              return title + "\n" + body + ((" " + step) if step else "")
+              return "<b>" + title + "</b>\n" + body + ((" " + step) if step else "")
 
 
           def err_retry(key):
@@ -406,7 +406,7 @@ jobs:
               if IM:   # an inline job uploads into the bot's own vault chat: the inline message is the only thing the user sees
                   print("note skipped (inline job)")
                   return
-              tg("sendMessage", chat_id=CHAT, text=text, **thread_args())
+              tg("sendMessage", chat_id=CHAT, text=text, parse_mode="HTML", **thread_args())
 
 
           # ---------- Live status message (progress bar) ----------
@@ -452,7 +452,7 @@ jobs:
 
 
           def render(stage, done=None, total=None, speed=None, eta=None, frac=None):
-              lines = [stage]
+              lines = ["<b>%s</b>" % stage]
               if frac is None and done is not None and total:
                   frac = done / total
               if frac is not None:
@@ -480,11 +480,11 @@ jobs:
 
 
           def cancel_kb():
-              return kb([{"text": "Cancel", "callback_data": "x:" + JOB_ID}]) if (CB and JOB_ID and not NB) else None
+              return kb([{"text": "Cancel", "callback_data": "x:" + JOB_ID, "style": "danger"}]) if (CB and JOB_ID and not NB) else None
 
 
           def retry_kb():
-              return kb([{"text": "Retry", "callback_data": "r:" + JOB_ID}]) if (CB and JOB_ID and not NB) else None
+              return kb([{"text": "Retry", "callback_data": "r:" + JOB_ID, "style": "primary"}]) if (CB and JOB_ID and not NB) else None
 
 
           def status_target():
@@ -516,7 +516,7 @@ jobs:
                       k = cancel_kb()
                       if k:
                           extra["reply_markup"] = k
-                      r = tg("editMessageText", timeout=15, text=text, **status_target(), **extra)
+                      r = tg("editMessageText", timeout=15, text=text, parse_mode="HTML", **status_target(), **extra)
                       if r.get("ok"):
                           self.last_t, self.last_text = now, text
                           if self.extra and now - self.flood_at > 45:
@@ -542,7 +542,7 @@ jobs:
                       wait = self.block_until - time.time()
                       if 0 < wait <= 15:
                           time.sleep(wait)
-                      r = tg("editMessageText", timeout=15, text=text, reply_markup=markup or EMPTY_KB, **status_target())
+                      r = tg("editMessageText", timeout=15, text=text, parse_mode="HTML", reply_markup=markup or EMPTY_KB, **status_target())
                       if r.get("ok") or "not modified" in str(r.get("description", "")):
                           return
                   notify(text)
@@ -556,7 +556,7 @@ jobs:
 
           def fid_of(msg):
               """The Bot API file_id of the media in a sent message: {"t": kind, "i": file_id, "s": size, "d": seconds, "w", "h"}."""
-              for key, kind in (("animation", "animation"), ("video", "video"), ("photo", "photo"), ("document", "document")):
+              for key, kind in (("animation", "animation"), ("video", "video"), ("audio", "audio"), ("photo", "photo"), ("document", "document")):
                   v = msg.get(key)
                   if key == "photo":
                       v = v[-1] if isinstance(v, list) and v else None   # the biggest size
@@ -2060,9 +2060,9 @@ jobs:
                       row = []
               if row:
                   rows.append(row)
-              rows.append([{"text": "Audio only (MP3)", "callback_data": "qp:%s:a" % JOB_ID}])
-              rows.append([{"text": "Cancel", "callback_data": "qx:%s" % JOB_ID}])
-              r = tg("editMessageText", timeout=15, text=T["pick"], reply_markup=json.dumps({"inline_keyboard": rows}), **status_target())
+              rows.append([{"text": "Audio only", "callback_data": "qp:%s:a" % JOB_ID, "style": "primary"}])
+              rows.append([{"text": "Cancel", "callback_data": "qx:%s" % JOB_ID, "style": "danger"}])
+              r = tg("editMessageText", timeout=15, text=T["pick"], parse_mode="HTML", reply_markup=json.dumps({"inline_keyboard": rows}), **status_target())
               if r.get("ok"):
                   status.frozen = True   # no more progress edits over the menu
                   return True
