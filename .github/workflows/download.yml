@@ -202,7 +202,7 @@ jobs:
           W="$RUNNER_TEMP/prixt"
           mkdir -p "$W"
           cat > "$W/main.py" <<'PY'
-          import asyncio, base64, glob, hashlib, html as htmllib, importlib, ipaddress, json, math, os, re, signal, socket, subprocess, sys, threading, time, traceback
+          import asyncio, base64, glob, hashlib, html as htmllib, importlib, ipaddress, json, math, os, re, shutil, signal, socket, subprocess, sys, threading, time, traceback
           from urllib.parse import urljoin, urlparse
           import requests
 
@@ -253,9 +253,9 @@ jobs:
           MB = 1024 * 1024
           BOT_LIMIT = 49 * MB          # Bot API upload limit (with margin)
           MT_LIMIT = 1900 * MB         # MTProto bot upload limit is about 2000 MiB (with margin)
-          SPLIT_PART = 1500 * MB       # target size per part when splitting huge videos
+          SPLIT_PART = 1024 * MB       # target size per part when splitting huge videos
+          SPLIT_MAX = 4096 * MB        # biggest video that is downloaded and sent in parts (the runner's disk is limited)
           ALBUM_MAX_TOTAL = 150 * MB   # max total size for one album request
-          YT_MAX_MIN = 60              # YouTube videos longer than this are refused
           META = "/tmp/dlbot_meta.json"
           DONE = "/tmp/dlbot_done"     # marker: the job already reported its own result to Telegram
           COOKIES_FILE = "/tmp/ytdlp_cookies.txt"
@@ -291,13 +291,15 @@ jobs:
               "update": "Updating the downloader",
               "proxy": "Retrying through another connection",
               "scrape": "Looking for the media on the page",
-              "split": "Splitting the video",
+              "split": "Large file \u00b7 sending in %d parts",
+              "part": "Part %d/%d",
               "prep": "Preparing the upload",
-              "left": "left",
+              "left": "remaining",
+              "audio": "audio",
+              "video": "video",
               "source": "Source",
               "cancelled": "<b>Cancelled</b>\nThe download was stopped.",
               "partial": "<b>Sent %d of %d files</b>\nThe rest could not be delivered.",
-              "split_note": "The file is over <b>2 GB</b>, so it was sent in <b>%d</b> parts.",
               "cut_note": "Only the first <b>%d</b> items of this post were sent.",
               "link_one": "Direct link",
               "link_many": "Direct link %d/%d",
@@ -319,10 +321,11 @@ jobs:
               "geo": ("Download failed", "Not available in this server's region.", None, False),
               "nomedia": ("Download failed", "No downloadable media found in this link.", None, False),
               "unknown": ("Download failed", "Something went wrong.", "Try again.", True),
-              "toobig": ("File too large", "Over Telegram's limit even at the lowest quality.", None, False),
+              "toobig": ("File too large", "Too large even at the lowest quality.", None, False),
+              "splitfail": ("Upload failed", "Couldn't split the video into parts.", "Try again.", True),
               "toobig_botapi": ("File too large", "Over 50 MB.", "Set Upload to Auto in /setting.", False),
               "nobig": ("File too large", "Over 50 MB and large uploads aren't enabled.", None, False),
-              "toolong": ("Video too long", "The limit is %d minutes.", None, False),
+              "live": ("Live stream", "Live streams aren't supported.", "Send the link again after it ends.", False),
               "over2gb": ("File too large", "Over Telegram's 2 GB limit.", None, False),
               "send": ("Upload failed", "Telegram rejected the file.", "Try again.", True),
               "bigfail": ("Upload failed", "The large upload didn't complete.", "Try again.", True),
@@ -353,7 +356,8 @@ jobs:
 
           PRG = ("PRG|%(progress.status)s|%(info.id)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s"
                  "|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s"
-                 "|%(progress.fragment_index)s|%(progress.fragment_count)s")
+                 "|%(progress.fragment_index)s|%(progress.fragment_count)s"
+                 "|%(info.format_id)s|%(info.filesize,info.filesize_approx)s|%(info.vcodec)s|%(info.acodec)s")
 
           # Errors that usually mean "this server's IP is being blocked" (a different connection may help)
           BLOCK_RE = re.compile(
@@ -369,7 +373,10 @@ jobs:
 
 
           def size_limit():
-              return MT_LIMIT if mt_on() else BOT_LIMIT
+              """The biggest download that can be delivered. Inline results are a single file, so they are never split."""
+              if not mt_on():
+                  return BOT_LIMIT
+              return MT_LIMIT if IM else SPLIT_MAX
 
 
           # ---------- Log hygiene (the repository is public) ----------
@@ -427,16 +434,14 @@ jobs:
               except (OverflowError, ValueError):   # infinity / NaN from a stalled transfer
                   return "--"
               s = max(0, min(s, 99 * 3600))
-              if s < 60:
-                  return "%ds" % s
               if s < 3600:
-                  return "%dm %02ds" % (s // 60, s % 60)
-              return "%dh %02dm" % (s // 3600, (s % 3600) // 60)
+                  return "%d:%02d" % (s // 60, s % 60)
+              return "%d:%02d:%02d" % (s // 3600, (s % 3600) // 60, s % 60)
 
 
-          def bar(frac, width=18):
-              n = int(round(max(0.0, min(1.0, frac)) * width))
-              return "\u2588" * n + "\u2591" * (width - n)
+          def bar(frac, width=15):
+              n = int(math.ceil(max(0.0, min(1.0, frac)) * width - 1e-9))
+              return "\u25b0" * n + "\u25b1" * (width - n)
 
 
           class Smooth:
@@ -451,18 +456,20 @@ jobs:
                   return self.v
 
 
-          def render(stage, done=None, total=None, speed=None, eta=None, frac=None):
-              lines = ["<b>%s</b>" % stage]
+          def render(stage, done=None, total=None, speed=None, eta=None, frac=None, approx=False):
+              """Title and percent, the bar, the sizes, then speed and time left."""
               if frac is None and done is not None and total:
                   frac = done / total
+              head = "<b>%s</b>" % stage
+              lines = [head]
               if frac is not None:
                   frac = max(0.0, min(1.0, frac))
-                  lines.append("%s %d%%" % (bar(frac), int(frac * 100)))
-              info = []
+                  lines = ["%s \u00b7 %d%%" % (head, int(frac * 100)), bar(frac)]
               if done is not None and total:
-                  info.append("%s / %s" % (fmt_bytes(done), fmt_bytes(total)))
+                  lines.append("%s / %s%s" % (fmt_bytes(done), "~" if approx else "", fmt_bytes(total)))
               elif done is not None:
-                  info.append(fmt_bytes(done))
+                  lines.append(fmt_bytes(done))
+              info = []
               if speed:
                   info.append(fmt_bytes(speed) + "/s")
               if eta is not None:
@@ -470,6 +477,25 @@ jobs:
               if info:
                   lines.append(" \u00b7 ".join(info))
               return "\n".join(lines)
+
+
+          class SizeLock:
+              """One total per stream. yt-dlp's total for fragmented streams is an estimate that is recalculated after every
+              fragment, so it is never shown as it comes in: the exact size wins, then the size the site announced, otherwise
+              the first estimate made after 5% of the fragments. An approximate total only grows if the download passes it."""
+              def __init__(self):
+                  self.total = None
+
+              def feed(self, done, exact, announced, estimate, frac):
+                  """Returns (total or None, is it approximate)."""
+                  if exact:
+                      self.total = None
+                      return exact, False
+                  if self.total is None:
+                      self.total = announced or (estimate if (frac is None or frac >= 0.05) else None)
+                  if self.total and done:
+                      self.total = max(self.total, done)
+                  return self.total, True
 
 
           def kb(buttons):
@@ -749,7 +775,7 @@ jobs:
           # ---------- Job payload ----------
           def load_job():
               global URL, CHAT, THREAD, STATUS, QUALITY, SHOW_SRC, SPOILER, UP, MODE, IM, IMP, GIF, ASK, AUDIO, QCAP
-              global CB, JOB_ID, JOB_TOKEN, ATTEMPT, PROG_INT, HB_EVERY, NB, RP
+              global CB, JOB_ID, JOB_TOKEN, ATTEMPT, PROG_INT, HB_EVERY, NB, RP, MT_CONNS
               if JOB:
                   try:
                       from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -777,6 +803,8 @@ jobs:
                       if re.fullmatch(r"[A-Za-z0-9_-]{6,24}", jid) and cb.startswith("https://"):
                           JOB_ID, CB, JOB_TOKEN = jid, cb, str(d.get("jt", "") or "")
                       ATTEMPT = int(d.get("at", 0) or 0)
+                      if d.get("mc"):   # set in the bot's admin panel; it wins over the repository variable
+                          MT_CONNS = max(1, min(10, int(d["mc"])))
                       NB = bool(d.get("nb"))
                       rp = str(d.get("rp", "") or "")
                       RP = rp if re.fullmatch(r"\d{1,15}", rp) else ""
@@ -999,33 +1027,42 @@ jobs:
                   cmd += ["--playlist-items", "1:%d" % MAX_ITEMS, "-S", sort, "--merge-output-format", "mp4",
                           "-o", "out/%s%%(autonumber)s.%%(ext)s" % prefix]
               if is_youtube(target):
-                  cmd += ["--match-filter", "!is_live & duration<=?%d" % (YT_MAX_MIN * 60)]
+                  cmd += ["--match-filter", "!is_live"]   # no length limit: the size limit is what matters
               cmd += ["--", target]
               p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                    text=True, errors="replace", bufsize=1)
               ids, res = [], {"err": "", "too_big": False, "filtered": False, "total": 0}
               total_items = 0
-              sm, sm_cur = Smooth(), None
+              sm, sm_cur, size_lock = Smooth(), None, SizeLock()
               for line in p.stdout:
                   line = line.rstrip("\n")
                   if line.startswith("PRG|"):
                       parts = line.split("|")
-                      if len(parts) == 10:
+                      if len(parts) == 14:
                           st, cur = parts[1], parts[2]
                           if cur not in ids:
                               ids.append(cur)
-                          done, total = num(parts[3]), num(parts[4]) or num(parts[5])
+                          done = num(parts[3])
                           speed, eta = num(parts[6]), num(parts[7])
-                          if cur != sm_cur:
-                              sm, sm_cur = Smooth(), cur      # a new item starts: forget the old speed
+                          stream = (cur, parts[10])           # video and audio often come as two files, one after the other
+                          if stream != sm_cur:
+                              sm, sm_cur, size_lock = Smooth(), stream, SizeLock()
                           speed = sm.feed(speed)
+                          fi, fc = num(parts[8]), num(parts[9])
+                          frag = min(1.0, fi / fc) if (fc and fi is not None) else None
+                          total, approx = size_lock.feed(done, num(parts[4]), num(parts[11]), num(parts[5]), frag)
                           if speed and total and done is not None:
                               eta = max(0.0, (total - done) / speed)   # ETA from the smoothed speed, not from the last burst
-                          fi, fc = num(parts[8]), num(parts[9])
-                          frac = (fi / fc) if (not total and fc and fi) else None
+                          frac = frag if approx else None     # an approximate size: the percent comes from the fragments
                           shown = max(total_items, len(ids))
-                          label = T["download"] + (" (%d/%d)" % (ids.index(cur) + 1, shown) if shown > 1 else "")
-                          status.set(render(label, done, total, speed, eta, frac), force=(st == "finished"))
+                          label = T["download"]
+                          if not AUDIO and parts[12] == "none":
+                              label += " " + T["audio"]
+                          elif parts[13] == "none":
+                              label += " " + T["video"]
+                          if shown > 1:
+                              label += " (%d/%d)" % (ids.index(cur) + 1, shown)
+                          status.set(render(label, done, total, speed, eta, frac, approx), force=(st == "finished"))
                       continue
                   # Nothing from yt-dlp is echoed to the public log: it contains post ids and links.
                   low = line.lower()
@@ -2049,7 +2086,10 @@ jobs:
               download simply goes ahead in the default quality."""
               if not (CB and JOB_ID and not NB and STATUS and not IM):
                   return False
-              opts = quality_options(probe_info())
+              info = probe_info()
+              if info.get("is_live"):
+                  return False   # no menu for a live stream: the download step says why it is refused
+              opts = quality_options(info)
               if len(opts) < 2:
                   print("quality menu: nothing to choose, downloading")
                   return False
@@ -2298,6 +2338,7 @@ jobs:
               ext = os.path.splitext(path)[1].lower()
               is_gif = path in GIF_FILES
               is_audio = path in AUDIO_META
+              caption = with_part(path, caption)
               if is_gif:
                   method, field = "sendAnimation", "animation"
               elif is_audio:
@@ -2511,39 +2552,63 @@ jobs:
                   pass
 
 
+          PART_NOTES = {}   # part file -> "Part 1/3", shown in its caption
+
+
+          def with_part(path, caption):
+              return "\n".join(x for x in (PART_NOTES.get(path, ""), caption) if x)
+
+
           def split_video(path):
+              """Cuts a video into parts without re-encoding, each with its index at the front so that it streams in Telegram.
+              Returns the parts (the original is then removed), or [] when that was not possible."""
               dur, _, _ = probe(path)
               size = os.path.getsize(path)
               if dur <= 0:
                   return []
-              parts = max(2, math.ceil(size / SPLIT_PART))
-              seg = max(1, int(dur / parts) + 1)
+              if shutil.disk_usage(os.path.dirname(path) or ".").free < size * 1.05:
+                  print("split: not enough free disk space")
+                  return []
               base = os.path.splitext(path)[0]
-              subprocess.run(
-                  ["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-map", "0:v", "-map", "0:a?",
-                   "-c", "copy", "-f", "segment", "-segment_time", str(seg),
-                   "-reset_timestamps", "1", base + "_part%02d.mp4"],
-                  capture_output=True, stdin=subprocess.DEVNULL,
-              )
-              out = sorted(glob.glob(base + "_part*.mp4"))
-              if out:
-                  os.remove(path)
-              return out
+              # parts are cut at keyframes, so their sizes vary: if one comes out too big, try once more with smaller parts
+              for target in (SPLIT_PART, SPLIT_PART * 2 // 3):
+                  parts = max(2, math.ceil(size / target))
+                  status.set(render(T["split"] % parts), force=True)
+                  r = subprocess.run(
+                      ["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-map", "0:v:0", "-map", "0:a?",
+                       "-c", "copy", "-f", "segment", "-segment_time", "%.3f" % (dur / parts + 1),
+                       "-segment_format_options", "movflags=+faststart",
+                       "-reset_timestamps", "1", base + "_part%02d.mp4"],
+                      capture_output=True, stdin=subprocess.DEVNULL,
+                  )
+                  out = sorted(glob.glob(glob.escape(base) + "_part*.mp4"))
+                  if r.returncode == 0 and out and all(os.path.getsize(p) <= MT_LIMIT for p in out):
+                      os.remove(path)
+                      return out
+                  print("split: failed or a part is too big")
+                  for p in out:
+                      os.remove(p)
+                  if r.returncode != 0:
+                      break
+              return []
 
 
           def prepare_big(path):
               """Files over the MTProto limit are split into parts when they are videos; anything else is refused."""
-              size = os.path.getsize(path)
-              if size <= MT_LIMIT:
+              if os.path.getsize(path) <= MT_LIMIT:
                   return [path]
-              if os.path.splitext(path)[1].lower() in VIDEO_EXT:
-                  status.set(render(T["split"]), force=True)
-                  pieces = split_video(path)
-                  if pieces and all(os.path.getsize(p) <= MT_LIMIT for p in pieces):
-                      notify(T["split_note"] % len(pieces))
-                      return pieces
-              PROBLEMS.append(("over2gb",))
-              return []
+              if os.path.splitext(path)[1].lower() not in VIDEO_EXT:
+                  PROBLEMS.append(("over2gb",))
+                  return []
+              pieces = split_video(path)
+              if not pieces:
+                  PROBLEMS.append(("splitfail",))
+                  STATE["send_failed"] = True
+                  return []
+              for i, piece in enumerate(pieces, 1):
+                  PART_NOTES[piece] = T["part"] % (i, len(pieces))
+              status.set(render(T["split"] % len(pieces)), force=True)
+              return pieces
 
 
           def ensure_telethon():
@@ -2599,6 +2664,9 @@ jobs:
               return await sender.send(request)
 
 
+          PIPELINE = 2   # upload parts in flight on each connection
+
+
           async def parallel_upload(client, path, progress):
               """Telethon uploads a file over ONE connection, which is slow. Here the parts of a big file are sent over
               several connections at once (to the same data center, same login) and the finished upload is handed to
@@ -2640,8 +2708,11 @@ jobs:
                   fd = os.open(path, os.O_RDONLY)
                   sent = [0]
 
+                  # every connection keeps PIPELINE parts on the way, so it does not sit idle waiting for each answer
+                  lanes = len(senders) * PIPELINE
+
                   async def worker(i, sender):
-                      for idx in range(i, parts, len(senders)):
+                      for idx in range(i, parts, lanes):
                           data = os.pread(fd, part_size, idx * part_size)
                           req = SaveBigFilePartRequest(file_id, idx, parts, data)
                           for attempt in range(4):
@@ -2657,7 +2728,7 @@ jobs:
                           sent[0] += len(data)
                           progress(sent[0], size)
 
-                  tasks = [asyncio.ensure_future(worker(i, s)) for i, s in enumerate(senders)]
+                  tasks = [asyncio.ensure_future(worker(i, senders[i % len(senders)])) for i in range(lanes)]
                   await asyncio.gather(*tasks)
                   took = max(time.time() - t0, 0.001)
                   print("parallel upload: %.1f MB in %.1fs = %.2f MB/s over %d connections"
@@ -2760,7 +2831,7 @@ jobs:
                       kwargs["force_document"] = True
               elif ext != ".gif":
                   kwargs["force_document"] = True
-              caption = cap.get()
+              caption = with_part(path, cap.get())
               media_kwargs = {}
               if caption:
                   kwargs["caption"], kwargs["parse_mode"] = caption, "html"
@@ -3054,7 +3125,7 @@ jobs:
               got, last_err, fl = acquire(limit)
               if not got:
                   if fl["filtered"]:
-                      fail_key("toolong", YT_MAX_MIN)
+                      fail_key("live")
                   if fl["oversize"]:
                       fail_key("toobig_botapi" if UP == "b" else "toobig")
                   fail_key(classify_error(last_err))
@@ -3204,7 +3275,7 @@ jobs:
           MAIN = os.environ["DL_MAIN"]          # the download script
           REPORT = os.environ["DL_REPORT"]      # tells the user when a job died without saying anything
           DONE, META, COOKIES = "/tmp/dlbot_done", "/tmp/dlbot_meta.json", "/tmp/ytdlp_cookies.txt"
-          JOB_TIMEOUT = float(os.environ.get("DL_JOB_TIMEOUT", 25 * 60))
+          JOB_TIMEOUT = float(os.environ.get("DL_JOB_TIMEOUT", 40 * 60))
           POLL_TIMEOUT = float(os.environ.get("DL_POLL_TIMEOUT", 25))   # the Worker holds a poll for about 15 seconds
           RETRY_SLEEP = float(os.environ.get("DL_RETRY_SLEEP", 3))
 
