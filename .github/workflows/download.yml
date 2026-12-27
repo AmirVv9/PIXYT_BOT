@@ -596,6 +596,7 @@ jobs:
           def out_fids():
               return [dict(FID_BY_MSG[i], m=i) for i in SENT_IDS if i in FID_BY_MSG][:30]
           REPORTED = [False]
+          MENU_OPTS = []   # qualities shown in the quality menu; the Worker keeps them to show the next menu at once
           CANCELLED = [False]
 
 
@@ -640,7 +641,7 @@ jobs:
                   return
               REPORTED[0] = True
               cb_call("done", timeout=15, tries=3, ok=bool(ok), retryable=bool(retryable), cancelled=bool(cancelled),
-                      reason=str(reason)[:40], ids=SENT_IDS[:100], fids=out_fids())
+                      reason=str(reason)[:40], ids=SENT_IDS[:100], fids=out_fids(), opts=MENU_OPTS)
 
 
           def kill_children():
@@ -2065,6 +2066,7 @@ jobs:
               r = tg("editMessageText", timeout=15, text=T["pick"], parse_mode="HTML", reply_markup=json.dumps({"inline_keyboard": rows}), **status_target())
               if r.get("ok"):
                   status.frozen = True   # no more progress edits over the menu
+                  MENU_OPTS[:] = opts
                   return True
               print("quality menu: could not show it:", str(r.get("description", ""))[:100])
               return False
@@ -3181,11 +3183,11 @@ jobs:
           if not (m.get("status") or m.get("im")):
               raise SystemExit
           retry = bool(m.get("cb") and m.get("id")) and not cancelled and not m.get("nb")
-          text = "Cancelled\nThe download was stopped." if cancelled else (
-              "Something went wrong\nReason: The download stopped unexpectedly.\nNext step: Try again.")
-          kb = {"inline_keyboard": [[{"text": "Retry", "callback_data": "r:" + m["id"]}]] if retry else []}
+          text = "<b>Cancelled</b>\nThe download was stopped." if cancelled else (
+              "<b>Something went wrong</b>\nThe download stopped. Try again.")
+          kb = {"inline_keyboard": [[{"text": "Retry", "callback_data": "r:" + m["id"], "style": "primary"}]] if retry else []}
           where = {"inline_message_id": m["im"]} if m.get("im") else {"chat_id": m["chat"], "message_id": m["status"]}
-          data = urllib.parse.urlencode(dict(where, text=text, reply_markup=json.dumps(kb))).encode()
+          data = urllib.parse.urlencode(dict(where, text=text, parse_mode="HTML", reply_markup=json.dumps(kb))).encode()
           try:
               urllib.request.urlopen("https://api.telegram.org/bot" + os.environ["BOT_TOKEN"] + "/editMessageText", data, timeout=20)
           except Exception:
@@ -3360,11 +3362,11 @@ jobs:
           if not (m.get("status") or m.get("im")):
               raise SystemExit
           retry = bool(m.get("cb") and m.get("id")) and not cancelled and not m.get("nb")
-          text = "Cancelled\nThe download was stopped." if cancelled else (
-              "Something went wrong\nReason: The download stopped unexpectedly.\nNext step: Try again.")
-          kb = {"inline_keyboard": [[{"text": "Retry", "callback_data": "r:" + m["id"]}]] if retry else []}
+          text = "<b>Cancelled</b>\nThe download was stopped." if cancelled else (
+              "<b>Something went wrong</b>\nThe download stopped. Try again.")
+          kb = {"inline_keyboard": [[{"text": "Retry", "callback_data": "r:" + m["id"], "style": "primary"}]] if retry else []}
           where = {"inline_message_id": m["im"]} if m.get("im") else {"chat_id": m["chat"], "message_id": m["status"]}
-          data = urllib.parse.urlencode(dict(where, text=text, reply_markup=json.dumps(kb))).encode()
+          data = urllib.parse.urlencode(dict(where, text=text, parse_mode="HTML", reply_markup=json.dumps(kb))).encode()
           try:
               urllib.request.urlopen("https://api.telegram.org/bot" + os.environ["BOT_TOKEN"] + "/editMessageText", data, timeout=20)
           except Exception:
