@@ -69,7 +69,7 @@ const SITE_LABELS = "Instagram, TikTok, X, Pinterest, Reddit, YouTube";
 // (pinterest.* with any country domain is matched separately below)
 // ============================================================================
 
-const VERSION = "4.3";
+const VERSION = "4.4";
 const MAX_LINKS = 3;
 const QUALITY_NAMES = { H: "Best", M: "Medium", L: "Low" };
 const UPLOAD_NAMES = { a: "Auto", b: "Bot API", m: "MTProto" };
@@ -150,6 +150,7 @@ const POLL_HOLD_MS = 15000;          // how long an idle runner's request for wo
 // Every message follows the same shape: a short title, then Reason / Next step lines when something went wrong.
 const T = {
   starting: "Starting...",
+  cachePartial: "<b>Some files couldn't be sent</b>\nSend the link again.",
   pickQuality: "<b>Choose a quality from below</b>", // same text as T["pick"] in download.yml
   startFailed: "<b>Couldn't start the download</b>\nThe service didn't respond. Try again.",
   tooMany: `Only the first <b>${MAX_LINKS}</b> links were processed.`,
@@ -485,6 +486,8 @@ function cleanFids(v) {
     if (typeof r.i !== "string" || !/^[A-Za-z0-9_-]{10,200}$/.test(r.i)) continue;
     const o = { t: r.t, i: r.i };
     for (const k of ["s", "d", "w", "h", "m"]) if (Number.isInteger(r[k]) && r[k] >= 0) o[k] = r[k];
+    if (/^\d{1,30}$/.test(r.g)) o.g = String(r.g);       // album
+    if (/^Part \d+\/\d+$/.test(r.p)) o.p = r.p;          // part of a split video
     out.push(o);
     if (out.length >= 30) break;
   }
@@ -496,7 +499,7 @@ function cleanOpts(v) {
   const out = [];
   for (const o of Array.isArray(v) ? v : []) {
     if (!Array.isArray(o) || !Number.isInteger(o[0]) || o[0] < 144 || o[0] > 9999) continue;
-    out.push([o[0], Number.isInteger(o[1]) && o[1] > 0 ? o[1] : null]);
+    out.push([o[0], Number.isInteger(o[1]) && o[1] > 0 ? o[1] : null, Number.isInteger(o[2]) && o[2] > 0 ? o[2] : null]);
     if (out.length >= 6) break;
   }
   return out;
@@ -506,6 +509,36 @@ function cleanOpts(v) {
 function menuKey(p) {
   const id = p && p.u ? contentId(p.u) : null;
   return id ? "qo:" + id + (p.imp ? "|imp" : "") : "";
+}
+
+// The same file with another Spoiler or Source setting: those are applied when a file_id is sent, so they are not
+// part of this key (dedupeKey is "content|quality|spoiler|source" plus "|imp", "|gif", "|mp3").
+// Audio is the same file whatever the video quality setting, so the quality is left out of its key too.
+const mediaKey = (key) => {
+  const k = String(key).replace(/\|[01]\|[01](?=\||$)/, "");
+  return k.endsWith("|mp3") ? k.replace(QUALITY_PART, "") : k;
+};
+const QUALITY_PART = /\|(H|M|L|R\d{3,4})(?=\||$)/;
+const QUALITY_CAP = { H: Infinity, M: 720, L: 480 };
+
+// Other keys that stand for the very same file. "M", "L", "H" and a height picked in the quality menu ("R720") are
+// only different ways of asking: with the link's quality list it is known which of them download the same format
+// (the runner takes the biggest "res" up to the cap). opts = [[height, bytes, res]].
+function sameFileKeys(key, opts) {
+  const m = String(key).match(QUALITY_PART);
+  if (!m) return [key];
+  const swap = (q) => key.replace(QUALITY_PART, "|" + q);
+  if (key.endsWith("|mp3")) return [...new Set([key, swap("H"), swap("M"), swap("L")])];
+  const list = (opts || []).filter((o) => o[2] > 0);
+  const gets = (q) => {
+    const cap = q[0] === "R" ? Number(q.slice(1)) : QUALITY_CAP[q];
+    const fit = list.filter((o) => o[2] <= cap).sort((a, b) => b[2] - a[2] || b[0] - a[0])[0];
+    return fit ? fit[0] : null;
+  };
+  const want = gets(m[1]);
+  if (want === null) return [key];
+  const others = ["H", "M", "L", ...list.map((o) => "R" + o[0])].filter((q) => gets(q) === want);
+  return [...new Set([key, ...others.map(swap)])];
 }
 
 class Core {
@@ -562,6 +595,31 @@ class Core {
   }
 
   // ----- helpers -----
+  async sameKeys(key, p) {
+    const mk = menuKey(p);
+    const v = mk ? await this.s.get(mk) : null;
+    return sameFileKeys(key, v && v.o);
+  }
+
+  // The file_id record of a request: { f, ts, key } (key = the one it was found under), or null.
+  async freshMedia(key, p, now) {
+    if (!key) return null;
+    for (const k of await this.sameKeys(key, p)) {
+      const v = await this.s.get("fm:" + mediaKey(k));
+      if (v && now - v.ts < DEDUP_TTL_MS && Array.isArray(v.f) && v.f.length) return { ...v, key: k };
+    }
+    return null;
+  }
+
+  // The delivered messages of a request (copyMessages), for the same Spoiler and Source settings.
+  async freshRef(key, p, now) {
+    if (!key) return null;
+    for (const k of await this.sameKeys(key, p)) {
+      const c = await this.s.get("d:" + k);
+      if (c && now - c.ts < DEDUP_TTL_MS) return { chat: c.chat, ids: c.ids, key: k };
+    }
+    return null;
+  }
   job(id) { return this.s.get("j:" + id); }
   putJob(j) { return this.s.put("j:" + j.id, j); }
   lastSeen(j) { return Math.max(this.hb.get(j.id) || 0, j.th || 0, j.td || 0); }
@@ -803,10 +861,12 @@ class Core {
     }
     if (spec.key && spec.mode !== "link") {
       if (!opts.noCache) {
-        const c = await this.s.get("d:" + spec.key);
-        if (c && now - c.ts < DEDUP_TTL_MS) {
+        const m = await this.freshMedia(spec.key, spec.p, now);
+        const ref = await this.freshRef(spec.key, spec.p, now);
+        if (m || ref) {
           this.bump("cached");
-          return { state: "cached", ref: { chat: c.chat, ids: c.ids } };
+          const p = spec.p || {};
+          return { state: "cached", ref, key: (m && m.key) || spec.key, media: m ? { items: m.f, sp: p.sp, n: p.n, u: p.u, rp: p.rp } : null };
         }
       }
       const lid = await this.s.get("f:" + spec.key);
@@ -868,8 +928,7 @@ class Core {
     const r = this.rateCheck(user, chat, this.lim(), 1, now);
     if (r) return { state: "rate", wait: r.wait, scope: r.scope };
     const sent = async (key) => {
-      const c = key ? await this.s.get("d:" + key) : null;
-      return !!c && now - c.ts < DEDUP_TTL_MS;
+      return !!(await this.freshMedia(key, a.p, now)) || !!(await this.freshRef(key, a.p, now));
     };
     const opts = [];
     for (const [h, size] of v.o) opts.push({ h, size, ready: await sent(pickKey(a.p, "R" + h)) });
@@ -885,13 +944,13 @@ class Core {
   // ----- operations: inline mode -----
   // Known file_ids of a result (no download needed).
   async op_fidGet(a, now) {
-    const v = a.key ? await this.s.get("fi:" + a.key) : null;
+    const v = (await this.freshMedia(a.key, { u: a.u }, now)) || (a.key ? await this.s.get("fi:" + a.key) : null);
     return { f: v && now - v.ts < DEDUP_TTL_MS && Array.isArray(v.f) && v.f.length ? v.f : null };
   }
 
   // One inline query: known file_ids, or a note of what the placeholder result (id) stands for.
   async op_inq(a, now) {
-    const v = a.key ? await this.s.get("fi:" + a.key) : null;
+    const v = (await this.freshMedia(a.key, { u: a.u }, now)) || (a.key ? await this.s.get("fi:" + a.key) : null);
     if (v && now - v.ts < DEDUP_TTL_MS && Array.isArray(v.f) && v.f.length) return { f: v.f };
     await this.s.put("iq:" + a.id, { u: String(a.u).slice(0, 2000), q: a.q, user: String(a.user), ts: now, used: 0, am: a.am ? 1 : 0, gf: a.gf ? 1 : 0 });
     return { f: null };
@@ -921,6 +980,7 @@ class Core {
 
   async op_dropCache(a) {
     if (a.key) await this.s.delete("d:" + a.key);
+    if (a.key && a.media) await this.s.delete("fm:" + mediaKey(a.key)); // Telegram no longer accepts its file_ids
     return { ok: true };
   }
 
@@ -995,8 +1055,10 @@ class Core {
       if (j.key && j.mode !== "link" && ids.length && a.reason !== "partial") {
         await this.s.put("d:" + j.key, { chat: j.chat, ids, ts: now });
       }
-      if (j.key && j.mode !== "link" && fids.length && a.reason !== "partial") {
+      // only a complete set: a file without a file_id must never be silently missing from a later delivery
+      if (j.key && j.mode !== "link" && fids.length && fids.length === ids.length && a.reason !== "partial") {
         await this.s.put("fi:" + j.key, { f: fids, ts: now }); // inline mode reuses these file_ids: no second download
+        await this.s.put("fm:" + mediaKey(j.key), { f: fids, ts: now }); // chats reuse them with their own settings
       }
       if (j.im) this.fx.push({ t: "ifin", im: j.im, f: fids[0] || null });
       // remember the link of every message (lets /mp3 work as a reply to it)
@@ -1227,7 +1289,8 @@ class Core {
       const dd = await this.s.list({ prefix: "d:" });
       for (const [k, v] of dd) if (!v || now - v.ts > DEDUP_TTL_MS) await this.s.delete(k);
       for (const [k, v] of await this.s.list({ prefix: "fi:" })) if (!v || now - v.ts > DEDUP_TTL_MS) await this.s.delete(k);
-      for (const [k, v] of await this.s.list({ prefix: "qo:" })) if (!v || now - v.ts > MENU_TTL_MS) await this.s.delete(k);
+      for (const [k, v] of await this.s.list({ prefix: "fm:" })) if (!v || now - v.ts > DEDUP_TTL_MS) await this.s.delete(k);
+      for (const [k, v] of await this.s.list({ prefix: "qo:" })) if (!v || now - v.ts > DEDUP_TTL_MS) await this.s.delete(k);
       for (const [k, v] of await this.s.list({ prefix: "iq:" })) if (!v || now - v.ts > 2 * 3600000) await this.s.delete(k);
       if (now - (this.S.mmAt || 0) > 3600000) {
         this.S.mmAt = now; // once an hour: forget the links of messages older than two weeks
@@ -1597,7 +1660,43 @@ async function copyDelivered(env, to, from) {
   const body = { chat_id: cid(to.chat), from_chat_id: cid(from.chat), message_ids: from.ids };
   if (to.thread) body.message_thread_id = Number(to.thread);
   const r = await tg(env, "copyMessages", body);
-  return !!(r.ok && Array.isArray(r.result) && r.result.length > 0);
+  const n = r.ok && Array.isArray(r.result) ? r.result.length : 0; // Telegram skips messages it cannot copy
+  if (n < from.ids.length) console.log("cache copy failed:", n, "of", from.ids.length, String(r.description || "").slice(0, 120));
+  return n;
+}
+
+// Sends cached file_ids with the Spoiler and Source settings of the destination. Albums stay albums.
+async function sendCachedMedia(env, to, media) {
+  const items = media.items;
+  const source = media.n && media.u ? `<a href="${escHtml(media.u).replace(/"/g, "&quot;")}">Source</a>` : "";
+  const base = { chat_id: cid(to.chat) };
+  if (to.thread) base.message_thread_id = Number(to.thread);
+  if (media.rp) base.reply_parameters = { message_id: Number(media.rp), allow_sending_without_reply: true };
+  const dress = (f, i) => {
+    const o = {};
+    const caption = [f.p, i === 0 ? source : ""].filter(Boolean).join("\n");
+    if (caption) Object.assign(o, { caption, parse_mode: "HTML" });
+    if (media.sp && ["photo", "video", "animation"].includes(f.t)) o.has_spoiler = true;
+    if (f.t === "video") o.supports_streaming = true;
+    return o;
+  };
+  let sent = 0;
+  while (sent < items.length) {
+    const first = items[sent];
+    let n = 1;
+    while (first.g && n < 10 && items[sent + n] && items[sent + n].g === first.g) n++;
+    const r =
+      n > 1
+        ? await tg(env, "sendMediaGroup", { ...base, media: items.slice(sent, sent + n).map((f, k) => ({ type: f.t, media: f.i, ...dress(f, sent + k) })) })
+        : await tg(env, "send" + first.t[0].toUpperCase() + first.t.slice(1), { ...base, [first.t]: first.i, ...dress(first, sent) });
+    if (!r.ok) {
+      const why = String(r.description || "no answer");
+      console.log("cache delivery failed:", first.t, why.slice(0, 120));
+      return { sent, ok: false, dead: /file identifier|file_id|remote file|FILE_REFERENCE/i.test(why) };
+    }
+    sent += n;
+  }
+  return { sent, ok: true };
 }
 
 // Parallel connections for large uploads (admin panel, Limits); it travels with every job.
@@ -1609,6 +1708,9 @@ async function uploadConns(env) {
   }
 }
 
+// Where the runner may look up the file_id of a large upload without showing anything to the user.
+const vaultOf = (env) => (env.VAULT_CHAT ? { vc: String(env.VAULT_CHAT) } : {});
+
 // Executes the effects the coordinator asked for.
 async function runFx(env, co, fx, base, depth) {
   if (!fx || !fx.length || depth > 4) return;
@@ -1617,7 +1719,7 @@ async function runFx(env, co, fx, base, depth) {
     if (e.t === "dispatch") {
       jobs.push(
         (async () => {
-          const payload = { ...e.p, id: e.id, cb: base, jt: await jobToken(env, e.id), at: e.at, pi: e.pi, hi: 5, mc: await uploadConns(env) };
+          const payload = { ...e.p, id: e.id, cb: base, jt: await jobToken(env, e.id), at: e.at, pi: e.pi, hi: 5, mc: await uploadConns(env), ...vaultOf(env) };
           if (e.rid && e.warm) {
             // a warm runner: it learns its own id/token and how long it may stay (seconds)
             payload.rid = e.rid;
@@ -1639,7 +1741,7 @@ async function runFx(env, co, fx, base, depth) {
     } else if (e.t === "deliver") {
       jobs.push(
         (async () => {
-          const ok = await copyDelivered(env, e.to, e.from);
+          const ok = (await copyDelivered(env, e.to, e.from)) === e.from.ids.length;
           if (ok) await tg(env, "deleteMessage", { chat_id: cid(e.to.chat), message_id: Number(e.to.sid) });
           else await editStatus(env, e.to.chat, e.to.sid, fxMessage({ kind: "followFailed" }));
         })()
@@ -2912,7 +3014,7 @@ async function startInline(env, id, im, uid, base) {
   if (key && gf) key += "|gif";
   if (key && am) key += "|mp3";
   try {
-    const known = key ? await co.call("fidGet", { key }) : { f: null };
+    const known = key ? await co.call("fidGet", { key, u: t.rec.u }) : { f: null };
     if (known.f) {
       await finishInline(env, im, known.f[0]);
       return "ok";
@@ -3088,8 +3190,27 @@ async function applySubmitResult(env, co, r, t, base) {
     ok = true;
     await editStatus(env, t.chat, t.sid, { text: T.follow });
   } else if (r.state === "cached") {
-    const copied = await copyDelivered(env, { chat: t.chat, thread: t.thread }, r.ref);
-    if (copied) {
+    const to = { chat: t.chat, thread: t.thread };
+    let partial = false;
+    let done = false;
+    if (r.media) {
+      const s = await sendCachedMedia(env, to, r.media);
+      if (s.dead) await co.call("dropCache", { key: r.key, media: true });
+      done = s.ok;
+      partial = !s.ok && s.sent > 0;
+    }
+    if (!done && !partial && r.ref) {
+      const n = await copyDelivered(env, to, r.ref);
+      done = n === r.ref.ids.length;
+      partial = !done && n > 0;
+    }
+    if (partial) {
+      // some files already arrived: starting over would send them twice
+      await co.call("dropCache", { key: r.key });
+      await editStatus(env, t.chat, t.sid, { text: T.cachePartial });
+      return true;
+    }
+    if (done) {
       await tg(env, "deleteMessage", { chat_id: t.chat, message_id: Number(t.sid) });
       return true;
     }
@@ -3127,7 +3248,7 @@ function qualityKeyboard(id, opts, audioReady) {
 
 // Without the coordinator (no Durable Object bound): start the job right away, no queue, no buttons.
 async function legacyStart(env, p, id, base) {
-  const payload = { ...p, id, cb: base, jt: await jobToken(env, id), at: 0, pi: 7, hi: 5, nb: 1, mc: await uploadConns(env) };
+  const payload = { ...p, id, cb: base, jt: await jobToken(env, id), at: 0, pi: 7, hi: 5, nb: 1, mc: await uploadConns(env), ...vaultOf(env) };
   const r = await ghDispatch(env, await sealJob(env, payload));
   return r.ok;
 }
@@ -3666,7 +3787,7 @@ async function handleCb(request, env, ctx, base) {
       const r = await co.call("next", { rid, run: String(b.run || "").replace(/\D/g, "").slice(0, 20), base, lim });
       if (r.job) {
         const j = r.job;
-        const payload = { ...j.p, id: j.id, cb: base, jt: await jobToken(env, j.id), at: j.at, pi: j.pi, hi: 5, mc: await uploadConns(env) };
+        const payload = { ...j.p, id: j.id, cb: base, jt: await jobToken(env, j.id), at: j.at, pi: j.pi, hi: 5, mc: await uploadConns(env), ...vaultOf(env) };
         return json({ job: await sealJob(env, payload) });
       }
       return json(r.exit ? { exit: true } : { wait: true });

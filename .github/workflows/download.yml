@@ -219,6 +219,7 @@ jobs:
           AUDIO = False   # "/mp3" job: only the sound, as an mp3 with tags and a cover
           QCAP = None   # exact height picked in the quality menu (the quality "R720")
           IMP = False   # "PRIXT<link>" job: any public site is allowed and files are fetched with a browser-like request first
+          VAULT = ""   # private chat of the bot, used to read the file_id of a large upload
           IM = ""   # inline_message_id: set when the result goes into an inline message (the user typed @bot in some chat)
           QUALITY = (os.environ.get("QUALITY", "H").strip().upper() or "H")[:1]
           SHOW_SRC = True
@@ -577,6 +578,7 @@ jobs:
           status = Status()
           PROBLEMS = []   # (error key, args) for things that could not be sent (reported at the end)
           SENT_IDS = []   # Telegram message ids of everything delivered, in order (used for the duplicate cache)
+          PART_BY_MSG = {}  # message id -> "Part 1/3"
           FID_BY_MSG = {}  # message id -> Bot API file_id record {"t": kind, "i": file_id, ...}: lets inline mode reuse the file
 
 
@@ -592,6 +594,8 @@ jobs:
                   for src, dst in (("file_size", "s"), ("duration", "d"), ("width", "w"), ("height", "h")):
                       if isinstance(v.get(src), int):
                           rec[dst] = v[src]
+                  if msg.get("media_group_id"):
+                      rec["g"] = str(msg["media_group_id"])
                   return rec
               return None
 
@@ -606,21 +610,23 @@ jobs:
 
 
           def fid_via_forward(ids):
-              """A file sent over MTProto comes back without a Bot API file_id. Forwarding the message inside the same chat
-              returns a full Message that has it; the forwarded copy is deleted at once."""
+              """A file sent over MTProto comes back without a Bot API file_id. Forwarding the message into the vault chat
+              returns a full Message that has it; the forwarded copy is deleted at once. (An inline job already sends into
+              the vault chat.)"""
+              target = CHAT if IM else VAULT
               for mid in ids:
-                  r = tg("forwardMessage", timeout=60, chat_id=CHAT, from_chat_id=CHAT, message_id=mid, disable_notification="true")
+                  r = tg("forwardMessage", timeout=60, chat_id=target, from_chat_id=CHAT, message_id=mid, disable_notification="true")
                   if r.get("ok"):
                       rec = fid_of(r["result"])
                       if rec:
                           FID_BY_MSG[mid] = rec
-                      tg("deleteMessage", chat_id=CHAT, message_id=r["result"]["message_id"])
+                      tg("deleteMessage", chat_id=target, message_id=r["result"]["message_id"])
                   else:
                       print("file_id lookup failed:", str(r.get("description", ""))[:80])
 
 
           def out_fids():
-              return [dict(FID_BY_MSG[i], m=i) for i in SENT_IDS if i in FID_BY_MSG][:30]
+              return [dict(FID_BY_MSG[i], m=i, **({"p": PART_BY_MSG[i]} if i in PART_BY_MSG else {})) for i in SENT_IDS if i in FID_BY_MSG][:30]
           REPORTED = [False]
           MENU_OPTS = []   # qualities shown in the quality menu; the Worker keeps them to show the next menu at once
           CANCELLED = [False]
@@ -775,7 +781,7 @@ jobs:
           # ---------- Job payload ----------
           def load_job():
               global URL, CHAT, THREAD, STATUS, QUALITY, SHOW_SRC, SPOILER, UP, MODE, IM, IMP, GIF, ASK, AUDIO, QCAP
-              global CB, JOB_ID, JOB_TOKEN, ATTEMPT, PROG_INT, HB_EVERY, NB, RP, MT_CONNS
+              global CB, JOB_ID, JOB_TOKEN, ATTEMPT, PROG_INT, HB_EVERY, NB, RP, MT_CONNS, VAULT
               if JOB:
                   try:
                       from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -806,6 +812,11 @@ jobs:
                       if d.get("mc"):   # set in the bot's admin panel; it wins over the repository variable
                           MT_CONNS = max(1, min(10, int(d["mc"])))
                       NB = bool(d.get("nb"))
+                      vc = str(d.get("vc", "") or "")
+                      if re.fullmatch(r"-?\d+", vc):
+                          VAULT = vc
+                          SENSITIVE.append(vc)
+                          print("::add-mask::" + vc)
                       rp = str(d.get("rp", "") or "")
                       RP = rp if re.fullmatch(r"\d{1,15}", rp) else ""
                       im = str(d.get("im", "") or "").strip()
@@ -2076,7 +2087,8 @@ jobs:
                   best = max((f for f in pool if int(f["height"]) == h), key=lambda f: f.get("tbr") or 0)
                   size = fmt_size(best, dur)
                   muxed = best.get("acodec") not in (None, "none")
-                  out.append((h, (size + (0 if muxed else audio_size)) if size else None))
+                  res = min(int(best.get("width") or h), h)   # the smaller side: what yt-dlp's "res" sorting compares
+                  out.append((h, (size + (0 if muxed else audio_size)) if size else None, res))
               return out[:6]
 
 
@@ -2094,7 +2106,7 @@ jobs:
                   print("quality menu: nothing to choose, downloading")
                   return False
               rows, row = [], []
-              for h, size in opts:
+              for h, size, _ in opts:
                   row.append({"text": "%dp" % h + (" - " + fmt_mb(size) if size else ""), "callback_data": "qp:%s:%d" % (JOB_ID, h)})
                   if len(row) == 2:
                       rows.append(row)
@@ -2390,6 +2402,8 @@ jobs:
                           thfh.close()
                   if j.get("ok"):
                       note_fid(j["result"])
+                      if path in PART_NOTES:
+                          PART_BY_MSG[j["result"]["message_id"]] = PART_NOTES[path]
                       return [j["result"]["message_id"]]
               STATE["send_failed"] = True
               return []
@@ -2943,7 +2957,9 @@ jobs:
                                   await client.start(bot_token=TOKEN)
                                   peer = await resolve_peer(client)
                               ids = await mt_send_one(client, peer, seg[1], label, cap)
-                              if IM and ids:   # inline results need a Bot API file_id: get it by forwarding inside the vault
+                              if seg[1] in PART_NOTES:
+                                  PART_BY_MSG.update((i, PART_NOTES[seg[1]]) for i in ids)
+                              if (IM or VAULT) and ids:   # the cache needs a Bot API file_id
                                   await loop.run_in_executor(None, fid_via_forward, ids)
                           except Exception as e:
                               print("mtproto send failed:", type(e).__name__, redact(str(e))[:300])
