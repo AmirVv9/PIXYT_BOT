@@ -37,6 +37,7 @@
 // to ["message"] when you call setWebhook. For inline mode it must also receive "inline_query" and
 // "chosen_inline_result" (leave allowed_updates unset, or list all four).
 //
+// "@bot /gif <link>" gives the GIF in the same way.
 // Inline mode (type @yourbot <link> in any chat): needs the COORD Durable Object and a VAULT_CHAT variable:
 //   1. create a private group, add the bot as admin, send /id there and put that number in VAULT_CHAT
 //   2. BotFather: /setinline (placeholder text) and /setinlinefeedback (100%)
@@ -61,15 +62,16 @@ const SITES = [
   "pin.it",
   "youtube.com",
   "youtu.be",
+  "pornhub.com",
   "pimpbunny.com",
 ];
 const SITE_LABELS = "Instagram, TikTok, X, Pinterest, Reddit, YouTube";
 // (pinterest.* with any country domain is matched separately below)
 // ============================================================================
 
-const VERSION = "4.0";
+const VERSION = "4.3";
 const MAX_LINKS = 3;
-const QUALITY_NAMES = { H: "Best", M: "720p", L: "480p" };
+const QUALITY_NAMES = { H: "Best", M: "Medium", L: "Low" };
 const UPLOAD_NAMES = { a: "Auto", b: "Bot API", m: "MTProto" };
 
 // Sites that can be switched on or off in Quality Control (the key is what is stored in the settings)
@@ -99,13 +101,13 @@ const CONTACT_URL_DEFAULT = "https://t.me/lVvXxI";
 
 // Default limits (overridable with environment variables and in the admin panel)
 const LIMIT_DEFAULTS = {
-  maxRun: 6, qCap: 100, waitUser: 10, waitChat: 30, rateUser: 6, rateChat: 20, rateGlobal: 120, keepWarm: 5, maxIdle: 3, life: 50,
+  maxRun: 6, qCap: 100, waitUser: 10, waitChat: 30, rateUser: 6, rateChat: 20, rateGlobal: 120, keepWarm: 5, maxIdle: 3, life: 50, mtConns: 6,
 };
 const LIMIT_RANGE = {
   maxRun: [1, 20], qCap: [10, 500], waitUser: [3, 50], waitChat: [5, 100], rateUser: [1, 30], rateChat: [5, 100], rateGlobal: [20, 600],
-  keepWarm: [0, 15], maxIdle: [0, 10], life: [10, 300],
+  keepWarm: [0, 15], maxIdle: [0, 10], life: [10, 300], mtConns: [1, 10],
 };
-const LIMIT_STEP = { maxRun: 1, qCap: 10, waitUser: 1, waitChat: 5, rateUser: 1, rateChat: 5, rateGlobal: 10, keepWarm: 1, maxIdle: 1, life: 10 };
+const LIMIT_STEP = { maxRun: 1, qCap: 10, waitUser: 1, waitChat: 5, rateUser: 1, rateChat: 5, rateGlobal: 10, keepWarm: 1, maxIdle: 1, life: 10, mtConns: 1 };
 const LIMIT_NAMES = {
   maxRun: "Parallel downloads",
   qCap: "Queue size",
@@ -117,6 +119,7 @@ const LIMIT_NAMES = {
   keepWarm: "Keep warm (min)",
   maxIdle: "Idle runners",
   life: "Runner life (min)",
+  mtConns: "Upload connections",
 };
 const ENV_LIMITS = {
   rateUser: "RATE_LIMIT_PER_MIN", maxRun: "MAX_PARALLEL", waitUser: "WAIT_PER_USER", waitChat: "WAIT_PER_CHAT", qCap: "QUEUE_CAP",
@@ -130,6 +133,7 @@ const LEASE_MS = 90000;              // afterwards a heartbeat is expected at le
 const QUEUE_TTL_MS = 30 * 60000;     // jobs that waited longer than this are dropped
 const KEEP_FINISHED_MS = 60 * 60000; // finished jobs stay available for Retry for an hour
 const DEDUP_TTL_MS = 7 * 24 * 3600000;
+const MENU_TTL_MS = 24 * 3600000;    // quality lists are reused for a day (a new video can gain qualities later)
 const FORCE_CANCEL_MS = 25000;       // a running job that ignores Cancel for 25 s is stopped through the GitHub API
 const MAX_FOLLOWERS = 20;
 const HB_PERSIST_MS = 30000;         // the last heartbeat of a job is saved at most this often (survives a restart)
@@ -146,6 +150,7 @@ const POLL_HOLD_MS = 15000;          // how long an idle runner's request for wo
 // Every message follows the same shape: a short title, then Reason / Next step lines when something went wrong.
 const T = {
   starting: "Starting...",
+  pickQuality: "<b>Choose a quality from below</b>", // same text as T["pick"] in download.yml
   startFailed: "<b>Couldn't start the download</b>\nThe service didn't respond. Try again.",
   tooMany: `Only the first <b>${MAX_LINKS}</b> links were processed.`,
   unsupported: "<b>Link not supported</b>\nSee /help for supported sites.",
@@ -174,29 +179,32 @@ const T = {
   ].join("\n"),
   help: [
     "<b>PRIXT</b>",
-    `Send a link, get the media. Up to ${MAX_LINKS} links per message.`,
+    `You can send up to ${MAX_LINKS} links per message.`,
     "",
-    `<b>Sites</b>\n${SITE_LABELS}`,
+    "<b>Supported Platforms</b>",
+    SITE_LABELS.split(", ").join(" \u00b7 "),
     "",
-    "<b>Add to your link</b>",
-    "<code>/gif</code>  Send the video as a GIF",
-    "<code>/mp3</code>  Audio only (also works as a reply to a video I sent)",
-    "<code>/link</code>  Direct link instead of the file",
-    "<code>Q:H</code> <code>Q:M</code> <code>Q:L</code>  Best, 720p or 480p",
-    "<code>\u00d7\u00d7</code>  Two \u00d7 in a message and I ignore its links",
+    "<b>Quick Options</b>",
+    "Add any of these options to your message:",
     "",
-    "<b>Quality Control</b>",
-    "Turn it on in /setting and I will ask which quality you want before sending.",
+    "\u2022 /gif  Send the video as a GIF.",
+    "\u2022 /mp3  Send audio only.",
+    "\u2022 /link  Get a direct download link.",
+    "\u2022 Q:H \u2014 Best available quality.",
+    "\u2022 Q:M \u2014 Medium quality.",
+    "\u2022 Q:L \u2014 Low quality.",
+    "\u2022 \u00d7\u00d7 \u2014 Ignore all links in a message.",
     "",
     "<b>Commands</b>",
-    "/setting  Your preferences",
-    "/help  This message",
+    "\u2022 /setting \u2014 Manage your preferences.",
+    "\u2022 /help \u2014 Show this help message.",
     "",
-    "In groups with topics, every topic has its own settings.",
+    "In groups with Topics enabled, each topic has its own independent settings.",
   ].join("\n"),
   menuUpdated: "Menu updated.",
   contact: "<b>Questions, ideas or a problem?</b>\nSend a message to the admin.",
-  setup: "<b>Using me in a group</b>\nAdd me, then make me an admin with the <b>Delete messages</b> permission.",
+  // shown under /help in private chats only
+  setup: "To use PRIXT in your group, use the button below.\nDon't forget to grant it the Delete Messages permission.",
   adminOnly: "Only group admins can change the settings.",
   noStorage: "<b>Settings aren't available yet</b>\nThe bot owner needs to connect a KV namespace named <code>SETTINGS</code>.",
   saved: "Saved",
@@ -481,6 +489,23 @@ function cleanFids(v) {
     if (out.length >= 30) break;
   }
   return out;
+}
+
+// The quality list a runner reports (checked like cleanFids): [[height, bytes or null]], best first.
+function cleanOpts(v) {
+  const out = [];
+  for (const o of Array.isArray(v) ? v : []) {
+    if (!Array.isArray(o) || !Number.isInteger(o[0]) || o[0] < 144 || o[0] > 9999) continue;
+    out.push([o[0], Number.isInteger(o[1]) && o[1] > 0 ? o[1] : null]);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+// Where the quality list of a link is stored ("" = a link whose content may change: never stored).
+function menuKey(p) {
+  const id = p && p.u ? contentId(p.u) : null;
+  return id ? "qo:" + id + (p.imp ? "|imp" : "") : "";
 }
 
 class Core {
@@ -832,6 +857,31 @@ class Core {
     );
   }
 
+  // A quality menu for a link that was asked about before: no runner is needed. The job is stored as "asked",
+  // exactly like one whose runner has shown the menu, so the buttons work the same way.
+  async op_menu(a, now) {
+    const k = menuKey(a.p);
+    const v = k ? await this.s.get(k) : null;
+    if (!v || now - v.ts >= MENU_TTL_MS) return { state: "none" };
+    const user = String(a.user);
+    const chat = String(a.chat);
+    const r = this.rateCheck(user, chat, this.lim(), 1, now);
+    if (r) return { state: "rate", wait: r.wait, scope: r.scope };
+    const sent = async (key) => {
+      const c = key ? await this.s.get("d:" + key) : null;
+      return !!c && now - c.ts < DEDUP_TTL_MS;
+    };
+    const opts = [];
+    for (const [h, size] of v.o) opts.push({ h, size, ready: await sent(pickKey(a.p, "R" + h)) });
+    const audio = await sent(pickKey(a.p, "a"));
+    await this.putJob({
+      id: a.id, user, chat, thread: a.thread ? String(a.thread) : "", sid: String(a.sid), key: "",
+      mode: "download", p: a.p, at: 0, st: "asked", t0: now, tf: now, fl: [], im: "", cs: "",
+    });
+    this.bump("ask");
+    return { state: "menu", id: a.id, opts, audio };
+  }
+
   // ----- operations: inline mode -----
   // Known file_ids of a result (no download needed).
   async op_fidGet(a, now) {
@@ -843,7 +893,7 @@ class Core {
   async op_inq(a, now) {
     const v = a.key ? await this.s.get("fi:" + a.key) : null;
     if (v && now - v.ts < DEDUP_TTL_MS && Array.isArray(v.f) && v.f.length) return { f: v.f };
-    await this.s.put("iq:" + a.id, { u: String(a.u).slice(0, 2000), q: a.q, user: String(a.user), ts: now, used: 0, am: a.am ? 1 : 0 });
+    await this.s.put("iq:" + a.id, { u: String(a.u).slice(0, 2000), q: a.q, user: String(a.user), ts: now, used: 0, am: a.am ? 1 : 0, gf: a.gf ? 1 : 0 });
     return { f: null };
   }
 
@@ -933,6 +983,9 @@ class Core {
     const tm = !j.wm && j.run && j.h1 && j.td ? { run: j.run, t0: j.t0, td: j.td, h1: j.h1 } : null;
     if (a.ok && a.reason === "asked") {
       await this.finish(j, "asked", now); // the quality menu is on screen; the pick starts a new job
+      const mk = menuKey(j.p);
+      const opts = cleanOpts(a.opts);
+      if (mk && opts.length > 1) await this.s.put(mk, { o: opts, ts: now });
       this.bump("ask");
     } else if (a.ok) {
       await this.finish(j, "done", now);
@@ -1174,6 +1227,7 @@ class Core {
       const dd = await this.s.list({ prefix: "d:" });
       for (const [k, v] of dd) if (!v || now - v.ts > DEDUP_TTL_MS) await this.s.delete(k);
       for (const [k, v] of await this.s.list({ prefix: "fi:" })) if (!v || now - v.ts > DEDUP_TTL_MS) await this.s.delete(k);
+      for (const [k, v] of await this.s.list({ prefix: "qo:" })) if (!v || now - v.ts > MENU_TTL_MS) await this.s.delete(k);
       for (const [k, v] of await this.s.list({ prefix: "iq:" })) if (!v || now - v.ts > 2 * 3600000) await this.s.delete(k);
       if (now - (this.S.mmAt || 0) > 3600000) {
         this.S.mmAt = now; // once an hour: forget the links of messages older than two weeks
@@ -1546,6 +1600,15 @@ async function copyDelivered(env, to, from) {
   return !!(r.ok && Array.isArray(r.result) && r.result.length > 0);
 }
 
+// Parallel connections for large uploads (admin panel, Limits); it travels with every job.
+async function uploadConns(env) {
+  try {
+    return limitsOf(env, await getGCfg(env)).mtConns;
+  } catch {
+    return LIMIT_DEFAULTS.mtConns;
+  }
+}
+
 // Executes the effects the coordinator asked for.
 async function runFx(env, co, fx, base, depth) {
   if (!fx || !fx.length || depth > 4) return;
@@ -1554,7 +1617,7 @@ async function runFx(env, co, fx, base, depth) {
     if (e.t === "dispatch") {
       jobs.push(
         (async () => {
-          const payload = { ...e.p, id: e.id, cb: base, jt: await jobToken(env, e.id), at: e.at, pi: e.pi, hi: 5 };
+          const payload = { ...e.p, id: e.id, cb: base, jt: await jobToken(env, e.id), at: e.at, pi: e.pi, hi: 5, mc: await uploadConns(env) };
           if (e.rid && e.warm) {
             // a warm runner: it learns its own id/token and how long it may stay (seconds)
             payload.rid = e.rid;
@@ -2008,6 +2071,7 @@ async function adminPage(env, page, arg, user, notice) {
       ["Waiting (admins are exempt)", ["waitUser", "waitChat"]],
       ["Rate, links per minute", ["rateUser", "rateChat", "rateGlobal"]],
       ["Warm runners (0 minutes = off)", ["keepWarm", "maxIdle", "life"]],
+      ["Large uploads (1 = no parallel upload)", ["mtConns"]],
     ];
     const text = joinSections("<b>Limits</b>\nChanges apply immediately. A blue value differs from the default.", ...groups.map(([t, ks]) => section(t, ks.map((k) => `${LIMIT_NAMES[k]}: ${lim[k]}`))));
     return { text: note + text, kb: [...groups.flatMap(([, ks]) => ks.map(row)), [kbBtn("Reset to defaults", "ad:lr", "danger")], navRow("m")] };
@@ -2407,6 +2471,12 @@ const dedupeKey = (href, quality, s) => {
   return id ? `${id}|${quality}|${s.sp}|${s.n}` : "";
 };
 
+// The cache key of a choice in the quality menu: "R720", or "a" for audio only. s = { q, sp, n }.
+const pickKey = (p, choice, s = p) => {
+  const key = dedupeKey(p.u, choice === "a" ? s.q : choice, s);
+  return key && choice === "a" ? key + "|mp3" : key;
+};
+
 // ---------- Access control and per-user brake (in memory: a brake against bursts, the exact limits live in the coordinator) ----------
 const RATE = new Map();
 function rateCheck(key, cost, limit) {
@@ -2555,10 +2625,11 @@ async function loadSettings(env, key) {
 }
 
 const onOff = (v) => (v ? "ON" : "OFF");
+const nextOf = (list, cur) => list[(list.indexOf(cur) + 1) % list.length];
 
 function scopeName(chat, thread) {
-  if (chat.type === "private") return "this private chat";
-  return thread ? "this topic" : "this chat";
+  if (chat.type === "private") return "This private chat";
+  return thread ? "This topic" : "This chat";
 }
 
 function settingsText(s, chat, thread) {
@@ -2577,21 +2648,14 @@ function settingsText(s, chat, thread) {
 
 function settingsKeyboard(s, thread) {
   const cb = (action) => `cfg:${thread || 0}:${action}`;
-  const pick = (label, selected) => (selected ? `[${label}]` : label);
   const toggle = (label, on, action) => ({ text: `${label}: ${onOff(on)}`, callback_data: cb(action), ...(on ? { style: "success" } : {}) });
-  const choice = (label, selected, action) => ({ text: pick(label, selected), callback_data: cb(action), ...(selected ? { style: "primary" } : {}) });
   const qcOn = qcLabel(s) !== "OFF";
   return {
     inline_keyboard: [
       [toggle("Spoiler", s.sp, "sp")],
-      [
-        { text: "Quality", callback_data: cb("noop") },
-        ...["H", "M", "L"].map((q) => choice(QUALITY_NAMES[q], s.q === q, `q:${q}`)),
-      ],
-      [
-        { text: "Upload", callback_data: cb("noop") },
-        ...["a", "b", "m"].map((u) => choice(UPLOAD_NAMES[u], s.up === u, `up:${u}`)),
-      ],
+      // one button each: every press moves to the next option
+      [{ text: `Default quality: ${QUALITY_NAMES[s.q]}`, callback_data: cb("q"), style: "primary" }],
+      [{ text: `Upload method: ${UPLOAD_NAMES[s.up]}`, callback_data: cb("up"), style: "primary" }],
       [{ text: `Quality Control: ${qcOn ? "ON" : "OFF"}`, callback_data: cb("qcp"), ...(qcOn ? { style: "success" } : {}) }],
       [toggle("Source", s.n, "n"), toggle("Delete link", s.d, "d")],
       [
@@ -2607,11 +2671,11 @@ function qcPanelText(s, chat, thread) {
     "<b>Quality Control</b>",
     `Applies to: ${scopeName(chat, thread)}`,
     "",
-    "When it is ON for a site, I show the available qualities as buttons before sending the media, and send the one you pick.",
+    "When enabled for a site, I'll show you the available quality options before sending the media. Just pick one, and I'll send it.",
     "",
-    "<b>All</b> covers every link, even sites that are not listed. With All on, switch a site OFF to leave it out.",
+    "When All is ON, turn individual sites OFF to exclude them.",
     "",
-    `<b>Now</b>: ${qcLabel(s)}`,
+    `Now: ${qcLabel(s)}`,
   ].join("\n");
 }
 
@@ -2694,8 +2758,8 @@ async function settingsCallback(cq, env, parts, g) {
       if (action === "sp") s.sp = s.sp ? 0 : 1;
       else if (action === "n") s.n = s.n ? 0 : 1;
       else if (action === "d") s.d = s.d ? 0 : 1;
-      else if (action === "q" && ["H", "M", "L"].includes(value)) s.q = value;
-      else if (action === "up" && ["a", "b", "m"].includes(value)) s.up = value;
+      else if (action === "q") s.q = ["H", "M", "L"].includes(value) ? value : nextOf(["H", "M", "L"], s.q);
+      else if (action === "up") s.up = ["a", "b", "m"].includes(value) ? value : nextOf(["a", "b", "m"], s.up);
       else if (action === "qc") s.qc = toggleQc(s.qc, value);
       else if (action !== "qcp" && action !== "back") {
         await ack();
@@ -2769,12 +2833,14 @@ async function handleInlineQuery(iq, env, base) {
   const qm = text.match(Q_RE);
   const quality = qm ? qm[1].toUpperCase() : s.q;
   const am = MP3_RE.test(text); // "/mp3" in the query: the audio of the link
+  const gf = !am && GIF_RE.test(text); // "/gif": the video as a GIF (/mp3 wins, as in chats)
   let key = dedupeKey(url, quality, s);
+  if (key && gf) key += "|gif";
   if (key && am) key += "|mp3";
   const id = newId();
   let r = { f: null };
   try {
-    r = await co.call("inq", { key, id, u: url, q: quality, user: String(uid), am });
+    r = await co.call("inq", { key, id, u: url, q: quality, user: String(uid), am, gf });
   } catch (e) {
     console.log("inline lookup failed:", e && e.message);
     await answer([]);
@@ -2789,9 +2855,9 @@ async function handleInlineQuery(iq, env, base) {
     {
       type: "article",
       id,
-      title: am ? "Download audio (MP3)" : "Download",
-      description: am ? `${host}  -  MP3` : `${host}  -  ${QUALITY_NAMES[quality] || ""}`.trim(),
-      thumbnail_url: `${base}/i/dl.png`,
+      title: am ? "Download audio (MP3)" : gf ? "Download GIF" : "Download",
+      description: am ? `${host}  -  MP3` : gf ? `${host}  -  GIF` : `${host}  -  ${QUALITY_NAMES[quality] || ""}`.trim(),
+      thumbnail_url: `${base}/i/dl.png?v=2`,
       thumbnail_width: 96,
       thumbnail_height: 96,
       input_message_content: { message_text: T.inPrep, parse_mode: "HTML", link_preview_options: { is_disabled: true } },
@@ -2841,7 +2907,9 @@ async function startInline(env, id, im, uid, base) {
   }
   const s = await loadSettings(env, settingsKey(uid, 0));
   const am = !!t.rec.am;
+  const gf = !!t.rec.gf;
   let key = dedupeKey(t.rec.u, t.rec.q, s);
+  if (key && gf) key += "|gif";
   if (key && am) key += "|mp3";
   try {
     const known = key ? await co.call("fidGet", { key }) : { f: null };
@@ -2850,7 +2918,7 @@ async function startInline(env, id, im, uid, base) {
       return "ok";
     }
     const lim = limitsOf(env, g);
-    const p = { u: t.rec.u, c: String(env.VAULT_CHAT), t: "", s: "", q: t.rec.q, n: s.n, sp: s.sp, up: s.up, m: "", im, ...(am ? { am: 1 } : {}) };
+    const p = { u: t.rec.u, c: String(env.VAULT_CHAT), t: "", s: "", q: t.rec.q, n: s.n, sp: s.sp, up: s.up, m: "", im, ...(am ? { am: 1 } : {}), ...(gf ? { gf: 1 } : {}) };
     const r = await co.call("submit", {
       id, user: String(uid), chat: String(env.VAULT_CHAT), cs: "i:" + uid, thread: "", sid: "", key, mode: "download", p,
       noCache: true, adm: isAdmin(env, g, uid), base, lim, im,
@@ -2954,48 +3022,57 @@ function pngEncode(w, h, rgba) {
   return out;
 }
 
-// A blue rounded square with a white "download" arrow, drawn with 3x3 anti-aliasing.
+// A deep violet rounded square with a lavender "download" arrow (round line ends), drawn with 4x4 anti-aliasing.
+// The shapes are measured on a 144 x 144 grid. After changing the look, raise ?v= on thumbnail_url:
+// Telegram and browsers keep the old picture for the same address.
+const ICON_LINES = [
+  [72, 39, 72, 86], // shaft
+  [51, 65, 72, 86], // head, left
+  [93, 65, 72, 86], // head, right
+  [45, 107, 99, 107], // tray
+];
+
 function downloadIcon(size) {
   const px = new Uint8Array(size * size * 4);
-  const S = size;
-  const inRound = (x, y, r) => {
-    const cx = Math.min(Math.max(x, r), S - r);
-    const cy = Math.min(Math.max(y, r), S - r);
-    return (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r;
+  const G = 144;
+  const R = 42; // corner radius
+  const inRound = (x, y) => {
+    const cx = Math.min(Math.max(x, R), G - R);
+    const cy = Math.min(Math.max(y, R), G - R);
+    return (x - cx) * (x - cx) + (y - cy) * (y - cy) <= R * R;
   };
-  const arrow = (x, y) => {
-    const u = x / S;
-    const v = y / S;
-    if (Math.abs(u - 0.5) <= 0.07 && v >= 0.2 && v <= 0.52) return true; // shaft
-    if (v >= 0.45 && v <= 0.68 && Math.abs(u - 0.5) <= (0.68 - v) * 1.45) return true; // head
-    if (Math.abs(v - 0.78) <= 0.04 && u >= 0.24 && u <= 0.76) return true; // tray
-    return false;
-  };
-  for (let y = 0; y < S; y++) {
-    for (let x = 0; x < S; x++) {
+  const onLine = (x, y) =>
+    ICON_LINES.some(([x1, y1, x2, y2]) => {
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const k = Math.min(1, Math.max(0, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)));
+      return Math.hypot(x - x1 - k * dx, y - y1 - k * dy) <= 6; // half the line width
+    });
+  const from = [76, 29, 149]; // top left, #4c1d95
+  const to = [46, 16, 101]; // bottom right, #2e1065
+  const ink = [221, 214, 254]; // #ddd6fe
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
       let bg = 0;
       let fg = 0;
-      for (let sy = 0; sy < 3; sy++) {
-        for (let sx = 0; sx < 3; sx++) {
-          const fx = x + (sx + 0.5) / 3;
-          const fy = y + (sy + 0.5) / 3;
-          if (inRound(fx, fy, S * 0.22)) {
+      for (let sy = 0; sy < 4; sy++) {
+        for (let sx = 0; sx < 4; sx++) {
+          const gx = ((x + (sx + 0.5) / 4) * G) / size;
+          const gy = ((y + (sy + 0.5) / 4) * G) / size;
+          if (inRound(gx, gy)) {
             bg++;
-            if (arrow(fx, fy)) fg++;
+            if (onLine(gx, gy)) fg++;
           }
         }
       }
-      const t = y / S;
-      const i = (y * S + x) * 4;
-      const a = bg / 9;
+      const t = (x + y + 1) / (2 * size);
       const w = bg ? fg / bg : 0;
-      px[i] = Math.round((42 + 20 * t) * (1 - w) + 255 * w);
-      px[i + 1] = Math.round((171 - 40 * t) * (1 - w) + 255 * w);
-      px[i + 2] = Math.round((238 - 10 * t) * (1 - w) + 255 * w);
-      px[i + 3] = Math.round(255 * a);
+      const i = (y * size + x) * 4;
+      for (let c = 0; c < 3; c++) px[i + c] = Math.round((from[c] + (to[c] - from[c]) * t) * (1 - w) + ink[c] * w);
+      px[i + 3] = Math.round((255 * bg) / 16);
     }
   }
-  return pngEncode(S, S, px);
+  return pngEncode(size, size, px);
 }
 
 // ---------- Starting jobs ----------
@@ -3034,9 +3111,23 @@ async function applySubmitResult(env, co, r, t, base) {
   return ok;
 }
 
+// The quality buttons, laid out like the ones the runner shows (ask_quality in download.yml).
+// "ready" = that quality was sent before and arrives at once.
+function qualityKeyboard(id, opts, audioReady) {
+  const rows = [];
+  opts.forEach((o, i) => {
+    const info = o.ready ? "ready" : o.size ? `${Math.max(1, Math.round(o.size / 1048576))} MB` : "";
+    if (i % 2 === 0) rows.push([]);
+    rows[rows.length - 1].push({ text: `${o.h}p` + (info ? ` - ${info}` : ""), callback_data: `qp:${id}:${o.h}` });
+  });
+  rows.push([{ text: "Audio only" + (audioReady ? " - ready" : ""), callback_data: `qp:${id}:a`, style: "primary" }]);
+  rows.push([{ text: "Cancel", callback_data: `qx:${id}`, style: "danger" }]);
+  return { inline_keyboard: rows };
+}
+
 // Without the coordinator (no Durable Object bound): start the job right away, no queue, no buttons.
 async function legacyStart(env, p, id, base) {
-  const payload = { ...p, id, cb: base, jt: await jobToken(env, id), at: 0, pi: 7, hi: 5, nb: 1 };
+  const payload = { ...p, id, cb: base, jt: await jobToken(env, id), at: 0, pi: 7, hi: 5, nb: 1, mc: await uploadConns(env) };
   const r = await ghDispatch(env, await sealJob(env, payload));
   return r.ok;
 }
@@ -3078,6 +3169,25 @@ async function startJobs(msg, env, urls, wantsLink, s, quality, g, base, openSet
     if (key && p.am) key += "|mp3";
     if (p.ask) key = ""; // this job only shows the menu: nothing to share or reuse
     let r = null;
+    if (co && p.ask) {
+      let menu = null;
+      try {
+        menu = await co.call("menu", { id, user, chat: String(msg.chat.id), thread: p.t, sid: String(sid), p, lim });
+      } catch (e) {
+        console.log("menu lookup failed:", e && e.message);
+      }
+      if (menu && menu.state === "menu") {
+        const shown = await editStatus(env, msg.chat.id, sid, { text: T.pickQuality, kb: qualityKeyboard(id, menu.opts, menu.audio) });
+        if (shown.ok) {
+          started++;
+          continue;
+        }
+      } else if (menu && menu.state === "rate") {
+        await editStatus(env, msg.chat.id, sid, { text: T.rate(menu.wait) });
+        continue;
+      }
+      // nothing stored for this link: a runner reads the qualities
+    }
     if (co) {
       const submit = (noCache) =>
         co.call("submit", { id, user, chat: String(msg.chat.id), thread: thread ? String(thread) : "", sid: String(sid), key, mode: wantsLink ? "link" : "download", p, noCache, adm, base, lim });
@@ -3256,8 +3366,7 @@ async function pickButton(cq, env, parts, base) {
   const q = audio ? "" : "R" + choice;
   const thread = info.thread ? parseInt(info.thread, 10) || 0 : 0;
   const s = await loadSettings(env, settingsKey(info.chat, thread));
-  let key = dedupeKey(info.u, audio ? s.q : q, s);
-  if (key && audio) key += "|mp3";
+  const key = pickKey({ u: info.u }, audio ? "a" : q, s);
   const lim = limitsOf(env, g);
   const call = (noCache) => co.call("pick", { id, user: String(uid), q, audio, key, force: !mine, noCache: !!noCache, adm, base, lim });
   let r;
@@ -3557,7 +3666,7 @@ async function handleCb(request, env, ctx, base) {
       const r = await co.call("next", { rid, run: String(b.run || "").replace(/\D/g, "").slice(0, 20), base, lim });
       if (r.job) {
         const j = r.job;
-        const payload = { ...j.p, id: j.id, cb: base, jt: await jobToken(env, j.id), at: j.at, pi: j.pi, hi: 5 };
+        const payload = { ...j.p, id: j.id, cb: base, jt: await jobToken(env, j.id), at: j.at, pi: j.pi, hi: 5, mc: await uploadConns(env) };
         return json({ job: await sealJob(env, payload) });
       }
       return json(r.exit ? { exit: true } : { wait: true });
@@ -3581,7 +3690,7 @@ async function handleCb(request, env, ctx, base) {
     if (b.op === "done") {
       if (!co) return json({});
       const r = await co.call("done", {
-        id, ok: !!b.ok, retryable: !!b.retryable, cancelled: !!b.cancelled, reason: String(b.reason || "").slice(0, 40), ids: b.ids, fids: b.fids, sv: !!b.sv, base, lim,
+        id, ok: !!b.ok, retryable: !!b.retryable, cancelled: !!b.cancelled, reason: String(b.reason || "").slice(0, 40), ids: b.ids, fids: b.fids, opts: b.opts, sv: !!b.sv, base, lim,
       });
       if (r.fx && r.fx.length) later(ctx, runFx(env, co, r.fx, base, 0));
       if (r.tm) later(ctx, recordTimings(env, co, r.tm));
