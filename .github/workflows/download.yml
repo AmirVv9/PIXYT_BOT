@@ -364,13 +364,13 @@ jobs:
           BLOCK_RE = re.compile(
               r"403|429|forbidden|blocked|not a bot|sign in to confirm|rate.?limit|too many requests|captcha"
               r"|network security|login required|log ?in|empty media response|unable to download webpage"
-              r"|content isn.?t available",
+              r"|\[youtube[^\]]*\].*content isn.?t available",
               re.I,
           )
 
 
           # The site is limiting this address or account (YouTube words it "This content isn't available")
-          RATE_RE = re.compile(r"content isn.?t available|rate.?limit|http error 429|too many requests", re.I)
+          RATE_RE = re.compile(r"\[youtube[^\]]*\].*content isn.?t available|rate.?limit|http error 429|too many requests", re.I)
 
 
           def mt_on():
@@ -1501,6 +1501,14 @@ jobs:
               return [first]
 
 
+          def field_names(obj):
+              """Names and types of the fields of a JSON object, never their values (the log is public)."""
+              if not isinstance(obj, dict):
+                  return type(obj).__name__
+              return ", ".join("%s:%s%s" % (str(k)[:30], type(v).__name__, "[%d]" % len(v) if isinstance(v, list) else "")
+                               for k, v in sorted(obj.items()))[:900]
+
+
           def tiktok_items(use_proxy):
               if "tiktok.com" not in host_of(URL):
                   return []
@@ -1513,19 +1521,25 @@ jobs:
                       item = (((data.get("__DEFAULT_SCOPE__") or {}).get("webapp.video-detail") or {})
                               .get("itemInfo") or {}).get("itemStruct") or {}
                       for im in ((item.get("imagePost") or {}).get("images") or [])[:MAX_ITEMS]:
+                          print("tiktok page image fields:", field_names(im))
                           urls = (im.get("imageURL") or {}).get("urlList") or []
                           if urls:
-                              out.append({"url": urls[0], "kind": "photo", "referer": "https://www.tiktok.com/"})
+                              out.append({"url": urls[0], "kind": "photo", "referer": "https://www.tiktok.com/", "weak": True})
                   except Exception as e:
                       print("tiktok page parse failed:", type(e).__name__)
-              if out:
-                  return out
-              # Last resort: a public third-party API (the link is sent to that service).
+              # Last resort: a public third-party API (the link is sent to that service). For a photo post it is also asked when
+              # the page had the pictures, to log which fields it has for live photos.
               d = json_get("https://www.tikwm.com/api/?hd=1&url=" + requests.utils.quote(URL, safe=""), use_proxy)
               data = (d or {}).get("data") or {}
+              if data.get("images") or out:
+                  print("tiktok api fields:", field_names(data))
+              if out:
+                  print("tiktok: pictures from the page,", len(out))
+                  return out
               fix = lambda u: ("https://www.tikwm.com" + u) if str(u).startswith("/") else u
               if data.get("images"):
-                  return [{"url": fix(u), "kind": "photo"} for u in data["images"][:MAX_ITEMS]]
+                  print("tiktok: pictures from the api,", len(data["images"]))
+                  return [{"url": fix(u), "kind": "photo", "weak": True} for u in data["images"][:MAX_ITEMS]]
               play = data.get("hdplay") or data.get("play")
               return [{"url": fix(play), "kind": "video"}] if play else []
 
@@ -1630,10 +1644,15 @@ jobs:
               return best or (u if isinstance(u, str) and u.startswith("http") else None)
 
 
+          IG_NO_VIDEO_URL = [False]   # the post data names a video but gives no link to it
+
+
           def ig_node_item(node):
               """One picture or video of a post as a media item (None when the data has no usable link)."""
               if node.get("is_video") is True or node.get("media_type") == 2 or node.get("video_versions") or node.get("video_url"):
                   v = ig_video_url(node)
+                  if not v:
+                      IG_NO_VIDEO_URL[0] = True
                   return {"url": v, "kind": "video", "referer": IG_REF} if v else None
               urls = ig_image_urls(node)
               if not urls:
@@ -1828,8 +1847,7 @@ jobs:
                           return []
                       # the biggest; without sizes the last one, which is the best in yt-dlp's order
                       best = max(reversed(clean), key=lambda t: (t.get("width") or 0) * (t.get("height") or 0))
-                      # weak: not yet confirmed on real posts, so such a result is not cached
-                      items.append({"url": best["url"], "kind": "photo", "referer": IG_REF, "weak": True})
+                      items.append({"url": best["url"], "kind": "photo", "referer": IG_REF})
                   return items[:MAX_ITEMS]
               except Exception as e:
                   print("instagram: yt-dlp picture list failed:", type(e).__name__)
@@ -1837,6 +1855,17 @@ jobs:
 
 
           def instagram_items(use_proxy):
+              IG_NO_VIDEO_URL[0] = False
+              items = ig_read_post(use_proxy)
+              if re.search(r"/(?:reel|reels|tv)/", URL):
+                  videos = [x for x in items if x["kind"] != "photo"]
+                  if items and not videos:
+                      print("instagram: only the cover of a video was found, not sending it")
+                  return videos
+              return items
+
+
+          def ig_read_post(use_proxy):
               if "instagram.com" not in host_of(URL):
                   return []
               m = re.search(r"/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", URL)
@@ -1868,6 +1897,9 @@ jobs:
               if best:
                   print("instagram: page data,", len(best), "item(s)")
                   return best
+              if IG_NO_VIDEO_URL[0]:   # the pictures left on the page would be the cover of that video
+                  print("instagram: video without a link, not sending its cover")
+                  return []
               if embed:   # only the embed page is clean enough for this (the post page also lists other posts)
                   got = ig_regex_items(embed)
                   if got:
@@ -2052,7 +2084,7 @@ jobs:
                   first = items[0]
                   first["alts"] = items[1:]
                   for x in items:
-                      if re.search(r"preview|trailer|teaser|thumb|sprite|/ads?/|promo", x["url"], re.I) or is_youtube(URL):
+                      if re.search(r"preview|trailer|teaser|thumb|sprite|/ads?/|promo", x["url"], re.I) or is_youtube(URL) or "instagram.com" in host_of(URL):
                           x["weak"] = True
                   return [first]
               if depth == 0:
@@ -3137,8 +3169,8 @@ jobs:
           ERROR_RULES = [
               (r"not a bot|sign in to confirm", "verify"),
               (r"geo.?restrict|in your country|in your region|your location|country", "geo"),
-              (r"429|rate.?limit|content isn.?t available|too many requests|try again later|403|forbidden|blocked|network security|captcha", "limited"),
-              (r"private|log ?in|logged|sign ?in|cookies|authenticat|confirm your age|age.?restrict|empty media response|accessible in your browser", "login"),
+              (r"429|rate.?limit|\[youtube[^\]]*\].*content isn.?t available|too many requests|try again later|403|forbidden|blocked|network security|captcha", "limited"),
+              (r"certain audiences|available to everyone|private|log ?in|logged|sign ?in|cookies|authenticat|confirm your age|age.?restrict|empty media response|accessible in your browser", "login"),
               (r"not available|unavailable|removed|deleted|does not exist|no longer|not found|404|410", "gone"),
               (r"no video|no media|unsupported url|there is no|no formats", "nomedia"),
           ]
@@ -3158,6 +3190,15 @@ jobs:
               """Returns (files, last error, flags). Strategy: yt-dlp, then a different connection when the error looks like
               an IP block, then an emergency yt-dlp update, then site-specific readers."""
               got, err, fl = run_ladder(limit, False)
+              if (got and not AUDIO and "tiktok.com" in host_of(URL)
+                      and all(os.path.splitext(f)[1].lower() in (".m4a", ".mp3", ".aac", ".opus", ".ogg") for f in got)):
+                  print("tiktok: only the sound was downloaded, looking for the pictures")
+                  items = tiktok_items(False)
+                  if items:
+                      clear_out()
+                      DEGRADED.clear()
+                      return download_items(items, False), err, fl
+                  degraded("only the sound of a photo post")
               if got or fl["oversize"] or fl["filtered"]:
                   return got, err, fl
               used_proxy = False

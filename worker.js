@@ -69,7 +69,7 @@ const SITE_LABELS = "Instagram, TikTok, X, Pinterest, Reddit, YouTube";
 // (pinterest.* with any country domain is matched separately below)
 // ============================================================================
 
-const VERSION = "4.6";
+const VERSION = "4.7";
 const MAX_LINKS = 3;
 const QUALITY_NAMES = { H: "Best", M: "Medium", L: "Low" };
 const UPLOAD_NAMES = { a: "Auto", b: "Bot API", m: "MTProto" };
@@ -2574,7 +2574,8 @@ function cacheGen(href) {
   try {
     const u = new URL(href);
     const h = u.hostname.toLowerCase();
-    if (/(^|\.)(instagram\.com|tiktok\.com|pin\.it)$/.test(h) || /(^|\.)pinterest\.[a-z.]+$/.test(h)) return "2~";
+    if (/(^|\.)tiktok\.com$/.test(h)) return "3~";
+    if (/(^|\.)(instagram\.com|pin\.it)$/.test(h) || /(^|\.)pinterest\.[a-z.]+$/.test(h)) return "2~";
     if (/(^|\.)(youtube\.com|youtu\.be)$/.test(h) && u.searchParams.has("list")) return "2~";
   } catch {}
   return "";
