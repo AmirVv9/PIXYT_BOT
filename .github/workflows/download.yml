@@ -363,9 +363,14 @@ jobs:
           # Errors that usually mean "this server's IP is being blocked" (a different connection may help)
           BLOCK_RE = re.compile(
               r"403|429|forbidden|blocked|not a bot|sign in to confirm|rate.?limit|too many requests|captcha"
-              r"|network security|login required|log ?in|empty media response|unable to download webpage",
+              r"|network security|login required|log ?in|empty media response|unable to download webpage"
+              r"|content isn.?t available",
               re.I,
           )
+
+
+          # The site is limiting this address or account (YouTube words it "This content isn't available")
+          RATE_RE = re.compile(r"content isn.?t available|rate.?limit|http error 429|too many requests", re.I)
 
 
           def mt_on():
@@ -388,6 +393,9 @@ jobs:
               for v in SENSITIVE:
                   s = s.replace(v, "<chat>")
               s = re.sub(r"https?://\S+", "<url>", s)
+              vid = re.search(r"[?&]v=([\w-]{6,})", URL)
+              if vid:
+                  s = s.replace(vid.group(1), "<id>")
               s = re.sub(r"(\[[A-Za-z0-9:_+-]+\])\s+[^\s:\[\]]+:", r"\1 <id>:", s)  # "[Instagram] DXyz123:" -> "[Instagram] <id>:"
               s = re.sub(r"out/\S+", "<file>", s)
               return s
@@ -441,7 +449,8 @@ jobs:
 
 
           def bar(frac, width=15):
-              n = int(math.ceil(max(0.0, min(1.0, frac)) * width - 1e-9))
+              f = max(0.0, min(1.0, frac))
+              n = int(math.ceil(f * width - 1e-9)) if f >= 1 else min(width - 1, int(math.ceil(f * width - 1e-9)))   # full only at 100%
               return "\u25b0" * n + "\u25b1" * (width - n)
 
 
@@ -480,23 +489,33 @@ jobs:
               return "\n".join(lines)
 
 
-          class SizeLock:
-              """One total per stream. yt-dlp's total for fragmented streams is an estimate that is recalculated after every
-              fragment, so it is never shown as it comes in: the exact size wins, then the size the site announced, otherwise
-              the first estimate made after 5% of the fragments. An approximate total only grows if the download passes it."""
+          class SizePlan:
+              """The total is worked out once, before the download, the same way the quality menu does it (fmt_size) for every
+              file of an item (video and audio), so it does not change while the bar moves. Progress is each file's own share of
+              that total."""
               def __init__(self):
-                  self.total = None
+                  self.items = {}
 
-              def feed(self, done, exact, announced, estimate, frac):
-                  """Returns (total or None, is it approximate)."""
-                  if exact:
-                      self.total = None
-                      return exact, False
-                  if self.total is None:
-                      self.total = announced or (estimate if (frac is None or frac >= 0.05) else None)
-                  if self.total and done:
-                      self.total = max(self.total, done)
-                  return self.total, True
+              def add(self, info):
+                  self.items[str(info.get("id"))] = {"info": info, "files": [info], "got": {}}
+
+              def add_files(self, files):
+                  if self.items and isinstance(files, list) and files:
+                      list(self.items.values())[-1]["files"] = files
+
+              def feed(self, item, fmt, frac):
+                  """Returns (done, total, is it approximate), or None when a size is unknown."""
+                  it = self.items.get(item)
+                  if not it:
+                      return None
+                  dur = it["info"].get("duration") or 0
+                  sizes = {str(f.get("format_id")): fmt_size(f, dur) for f in it["files"]}
+                  if fmt not in sizes or not all(sizes.values()):
+                      return None
+                  it["got"][fmt] = max(it["got"].get(fmt, 0.0), frac or 0.0)   # never backwards
+                  total = sum(sizes.values())
+                  done = sum(n * it["got"].get(k, 0.0) for k, n in sizes.items())
+                  return int(done), total, not all(f.get("filesize") for f in it["files"])
 
 
           def kb(buttons):
@@ -577,6 +596,15 @@ jobs:
 
           status = Status()
           PROBLEMS = []   # (error key, args) for things that could not be sent (reported at the end)
+          DEGRADED = []   # why the result may be incomplete or a substitute: such a result is delivered but never cached
+          RATE_LIMITED = [False]   # the site is limiting this runner's address (or the cookie account)
+          NO_COOKIES = [False]     # set for the one attempt that runs without cookies
+
+
+          def degraded(why):
+              if why not in DEGRADED:
+                  DEGRADED.append(why)
+                  print("result will not be cached:", why)
           SENT_IDS = []   # Telegram message ids of everything delivered, in order (used for the duplicate cache)
           PART_BY_MSG = {}  # message id -> "Part 1/3"
           FID_BY_MSG = {}  # message id -> Bot API file_id record {"t": kind, "i": file_id, ...}: lets inline mode reuse the file
@@ -673,7 +701,7 @@ jobs:
                   return
               REPORTED[0] = True
               cb_call("done", timeout=15, tries=3, ok=bool(ok), retryable=bool(retryable), cancelled=bool(cancelled),
-                      reason=str(reason)[:40], ids=SENT_IDS[:100], fids=out_fids(), opts=MENU_OPTS)
+                      reason=str(reason)[:40], ids=SENT_IDS[:100], fids=out_fids(), opts=MENU_OPTS, retire=RATE_LIMITED[0])
 
 
           def kill_children():
@@ -1006,19 +1034,29 @@ jobs:
 
           # ---------- yt-dlp ----------
           def base_cmd(target, use_proxy=False, referer=None):
-              cmd = [sys.executable, "-m", "yt_dlp", "--no-warnings", "--socket-timeout", "30", "--retries", "5",
+              cmd = [sys.executable, "-m", "yt_dlp", "--socket-timeout", "30", "--retries", "5",
                      "--extractor-retries", "3"]
               if is_youtube(target):
                   cmd += ["--js-runtimes", "node"]
               else:
                   cmd += ["--impersonate", "chrome"]
-              if os.path.exists(COOKIES_FILE):
+              if os.path.exists(COOKIES_FILE) and not NO_COOKIES[0]:
                   cmd += ["--cookies", COOKIES_FILE]
               if use_proxy and PROXY["url"]:
                   cmd += ["--proxy", PROXY["url"]]
               if referer:
                   cmd += ["--referer", referer]
               return cmd
+
+
+          def log_warnings(lines):
+              for w in lines[:6]:
+                  print("yt-dlp:", redact(w)[:250])
+
+
+          def note_rate_limit(err):
+              if RATE_RE.search(err or ""):
+                  RATE_LIMITED[0] = True
 
 
           def ytdlp(sort, limit, url=None, referer=None, use_proxy=False, prefix=""):
@@ -1038,15 +1076,31 @@ jobs:
                   cmd += ["--playlist-items", "1:%d" % MAX_ITEMS, "-S", sort, "--merge-output-format", "mp4",
                           "-o", "out/%s%%(autonumber)s.%%(ext)s" % prefix]
               if is_youtube(target):
-                  cmd += ["--match-filter", "!is_live"]   # no length limit: the size limit is what matters
+                  # watch?v=...&list=... is one video, not the whole list
+                  cmd += ["--no-playlist", "--match-filter", "!is_live"]   # no length limit: the size limit is what matters
+              # printed once per item before it is downloaded: what the progress bar's total is made of
+              cmd += ["--no-quiet", "--no-simulate",
+                      "--print", "before_dl:SZ|%(.{id,duration,format_id,filesize,filesize_approx,tbr})j",
+                      "--print", "before_dl:RF|%(requested_formats.:.{format_id,filesize,filesize_approx,tbr})j"]
               cmd += ["--", target]
               p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                    text=True, errors="replace", bufsize=1)
               ids, res = [], {"err": "", "too_big": False, "filtered": False, "total": 0}
+              warnings = []
               total_items = 0
-              sm, sm_cur, size_lock = Smooth(), None, SizeLock()
+              sm, sm_cur, plan = Smooth(), None, SizePlan()
               for line in p.stdout:
                   line = line.rstrip("\n")
+                  if line.startswith(("SZ|", "RF|")):
+                      try:
+                          data = json.loads(line[3:])
+                          if line.startswith("SZ|"):
+                              plan.add(data)
+                          else:
+                              plan.add_files(data)
+                      except (ValueError, AttributeError):
+                          pass   # "NA" (a single file) or unreadable: no planned total
+                      continue
                   if line.startswith("PRG|"):
                       parts = line.split("|")
                       if len(parts) == 14:
@@ -1057,19 +1111,33 @@ jobs:
                           speed, eta = num(parts[6]), num(parts[7])
                           stream = (cur, parts[10])           # video and audio often come as two files, one after the other
                           if stream != sm_cur:
-                              sm, sm_cur, size_lock = Smooth(), stream, SizeLock()
+                              sm, sm_cur = Smooth(), stream
                           speed = sm.feed(speed)
                           fi, fc = num(parts[8]), num(parts[9])
                           frag = min(1.0, fi / fc) if (fc and fi is not None) else None
-                          total, approx = size_lock.feed(done, num(parts[4]), num(parts[11]), num(parts[5]), frag)
+                          exact = num(parts[4])
+                          if st == "finished":
+                              share = 1.0
+                          elif exact and done is not None:
+                              share = min(1.0, done / exact)
+                          elif frag is not None:
+                              share = frag
+                          else:
+                              size = num(parts[11])
+                              share = min(0.99, done / size) if size and done else None
+                          planned = plan.feed(cur, parts[10], share)
+                          if planned:
+                              done, total, approx = planned
+                          else:
+                              total, approx = exact, False   # no plan: only a size that cannot change is shown
                           if speed and total and done is not None:
                               eta = max(0.0, (total - done) / speed)   # ETA from the smoothed speed, not from the last burst
-                          frac = frag if approx else None     # an approximate size: the percent comes from the fragments
+                          frac = None if total else frag
                           shown = max(total_items, len(ids))
                           label = T["download"]
-                          if not AUDIO and parts[12] == "none":
+                          if not planned and not AUDIO and parts[12] == "none":   # one bar per file: say which file
                               label += " " + T["audio"]
-                          elif parts[13] == "none":
+                          elif not planned and parts[13] == "none":
                               label += " " + T["video"]
                           if shown > 1:
                               label += " (%d/%d)" % (ids.index(cur) + 1, shown)
@@ -1089,10 +1157,14 @@ jobs:
                       res["filtered"] = True
                   if line.startswith("ERROR"):
                       res["err"] = line
+                  if line.startswith("WARNING") and line not in warnings:
+                      warnings.append(line)
               p.wait()
               print("yt-dlp exit code:", p.returncode, "| too large:", res["too_big"], "| filtered:", res["filtered"])
+              log_warnings(warnings)
               if res["err"]:
                   print("yt-dlp:", redact(res["err"])[:300])
+                  note_rate_limit(res["err"])
               return res
 
 
@@ -1140,10 +1212,14 @@ jobs:
                       return [], err, {"oversize": False, "filtered": True}
                   got = files()
                   if not r["too_big"] and all(os.path.getsize(f) <= limit for f in got):
+                      if got and err:
+                          degraded("yt-dlp reported an error for part of the post")
                       return got, err, {"oversize": False, "filtered": False}
                   big_seen = True
                   print("File too large at cap", cap, "- trying a lower quality")
                   status.set(render(T["lower"]), force=True)
+              if got and big_seen:
+                  degraded("an item over the size limit was left out")
               return got, err, {"oversize": big_seen, "filtered": False}
 
 
@@ -1220,12 +1296,15 @@ jobs:
               impersonate=True sends the request with a real browser's TLS fingerprint (curl_cffi): sites behind a
               Cloudflare-like protection refuse plain python requests."""
               cur = url
+              first_site = base_domain(urlparse(url).hostname or "")
               for _ in range(MAX_HOPS + 1):
                   if not safe_url(cur):
                       print("blocked an address that is not public")
                       return None, cur
                   host = urlparse(cur).hostname or ""
                   hdrs = dict(headers or {})
+                  if base_domain(host) != first_site:   # a caller's cookie never follows a redirect to another site
+                      hdrs = {k: v for k, v in hdrs.items() if k.lower() != "cookie"}
                   if not any(k.lower() == "cookie" for k in hdrs):
                       ck = cookie_header(host)
                       if ck:
@@ -1356,6 +1435,8 @@ jobs:
                   if headers:
                       hdrs.update(headers)
                   r, _ = http_get(url, headers=hdrs, timeout=30, proxies=proxies_for(use_proxy))
+                  if r is not None and r.status_code != 200:
+                      print("json fetch: HTTP", r.status_code, "from", base_domain(host_of(url)))
                   if r is None or r.status_code != 200 or int(r.headers.get("content-length") or 0) > MAX_PAGE:
                       return None
                   return r.json()
@@ -1414,7 +1495,7 @@ jobs:
                   print("pinterest: unexpected image host")
                   return []
               orig = re.sub(r"(pinimg\.com)/[^/]+/", r"\1/originals/", img, count=1)
-              first = {"url": orig, "kind": "photo"}
+              first = {"url": orig, "kind": "photo", "weak": True}   # for a video pin this is only its cover
               if orig != img:
                   first["alts"] = [{"url": img, "kind": "photo"}]
               return [first]
@@ -1595,6 +1676,9 @@ jobs:
                   it = ig_node_item(k) if isinstance(k, dict) else None
                   if it:
                       items.append(it)
+              if len(items) < len(kids):   # a slide or video without a usable link was left out
+                  for it in items:
+                      it["weak"] = True
               return items[:MAX_ITEMS]
 
 
@@ -1673,20 +1757,33 @@ jobs:
 
 
           def ig_meta_items(page):
-              """og:image and the embed picture: they work for every public post but can be a centre crop."""
-              out, seen = [], set()
+              """The embed picture and og:image: they work for every public post but can be a centre crop. Each picture is taken
+              once, as its best listed version: uncropped before cropped, then the widest."""
+              best, n = {}, 0   # picture path -> (cropped, -width, order, url)
 
-              def add(u):
+              def add(u, width=0):
+                  nonlocal n
                   u = htmllib.unescape(u).strip()
-                  key = urlparse(u).path
-                  if u.startswith("http") and IG_HOST_RE.search(host_of(u)) and key not in seen:
-                      seen.add(key)
-                      out.append({"url": u, "kind": "photo", "referer": IG_REF})
+                  if not (u.startswith("http") and IG_HOST_RE.search(host_of(u))):
+                      return
+                  key, n = urlparse(u).path, n + 1
+                  rank = (1 if IG_CROP_RE.search(u) else 0, -width, n, u)
+                  if key not in best or rank < best[key]:
+                      best[key] = rank
 
-              for mm in re.finditer(r'class="EmbeddedMediaImage"[^>]*\ssrc="([^"]+)"', page):
-                  add(mm.group(1))
+              for tag in re.findall(r'<img[^>]*class="EmbeddedMediaImage"[^>]*>|<img[^>]*(?=class="EmbeddedMediaImage")[^>]*>', page):
+                  for src in re.findall(r'\ssrc="([^"]+)"', tag):
+                      add(src)
+                  for srcset in re.findall(r'\ssrcset="([^"]+)"', tag):
+                      for u, w in re.findall(r"(https?://[^\s,]+)\s+(\d+)w", srcset):
+                          add(u, int(w))
               for mm in re.finditer(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', page, re.I):
                   add(mm.group(1))
+              out = []
+              for cropped, _, _, u in sorted(best.values(), key=lambda r: r[2]):
+                  out.append({"url": u, "kind": "photo", "referer": IG_REF})
+                  if cropped:
+                      print("instagram: only a cropped version of a picture was found")
               return out
 
 
@@ -1695,6 +1792,7 @@ jobs:
               mid = ig_media_id(code)
               ck = cookie_header_from_file("instagram.com")
               if not mid or "sessionid=" not in ck:
+                  print("instagram: web api skipped (no session cookie or no post code)")
                   return []
               hdrs = {"User-Agent": IG_UA, "X-IG-App-ID": IG_APP_ID, "Cookie": ck, "Accept": "*/*",
                       "X-Requested-With": "XMLHttpRequest", "Referer": IG_REF}
@@ -1704,7 +1802,38 @@ jobs:
                       got = ig_root_items(it)
                       if got:
                           return got
+              print("instagram: web api gave no media")
               return []
+
+
+          def ig_ytdlp_items(use_proxy):
+              """A photo post as yt-dlp sees it. It stops with "There is no video in this post", but when told to ignore the
+              missing formats it still lists the pictures of the post as thumbnails. Only /p/ links: a reel is always a video."""
+              if not re.search(r"/p/[A-Za-z0-9_-]+", URL):
+                  return []
+              try:
+                  r = subprocess.run(base_cmd(URL, use_proxy) + ["-J", "--ignore-no-formats-error", "--playlist-items",
+                                                                 "1:%d" % MAX_ITEMS, "--", URL],
+                                     capture_output=True, text=True, errors="replace", timeout=120, stdin=subprocess.DEVNULL)
+                  data = json.loads(r.stdout)
+                  entries = data.get("entries") if data.get("_type") == "playlist" else [data]
+                  items = []
+                  for e in entries or []:
+                      if not e or e.get("formats") or e.get("url") or e.get("duration"):
+                          return []   # a video (or something unexpected): the page readers handle it
+                      thumbs = [t for t in e.get("thumbnails") or [] if str(t.get("url", "")).startswith("http")]
+                      clean = [t for t in thumbs if not IG_CROP_RE.search(t["url"])]
+                      if not clean:
+                          print("instagram: yt-dlp lists no uncropped picture")
+                          return []
+                      # the biggest; without sizes the last one, which is the best in yt-dlp's order
+                      best = max(reversed(clean), key=lambda t: (t.get("width") or 0) * (t.get("height") or 0))
+                      # weak: not yet confirmed on real posts, so such a result is not cached
+                      items.append({"url": best["url"], "kind": "photo", "referer": IG_REF, "weak": True})
+                  return items[:MAX_ITEMS]
+              except Exception as e:
+                  print("instagram: yt-dlp picture list failed:", type(e).__name__)
+                  return []
 
 
           def instagram_items(use_proxy):
@@ -1717,6 +1846,10 @@ jobs:
               items = ig_api_items(code, use_proxy)
               if items:
                   print("instagram: web api,", len(items), "item(s)")
+                  return items
+              items = ig_ytdlp_items(use_proxy)
+              if items:
+                  print("instagram: yt-dlp pictures,", len(items), "item(s)")
                   return items
               best, pages, embed = [], [], ""
               for page_url in ("https://www.instagram.com/p/%s/embed/captioned/" % code, "https://www.instagram.com/p/%s/" % code):
@@ -1739,12 +1872,12 @@ jobs:
                   got = ig_regex_items(embed)
                   if got:
                       print("instagram: display_url strings,", len(got), "item(s)")
-                      return got
+                      return [dict(x, weak=True) for x in got]
               for page in pages:
                   got = ig_meta_items(page)
                   if got:
                       print("instagram: meta image,", len(got), "item(s) (may be cropped)")
-                      return got
+                      return [dict(x, weak=True) for x in got]
               return []
 
 
@@ -1840,6 +1973,8 @@ jobs:
               target = url or URL
               code, page, final = page_get(target, referer=(URL if depth else None), use_proxy=use_proxy)
               print("page scan: status", code, "| size", len(page or ""), "| depth", depth)
+              if code == 429 and depth == 0:
+                  RATE_LIMITED[0] = True
               if code != 200 or not page:
                   return []
               base = final or target
@@ -1916,6 +2051,9 @@ jobs:
                   items = [mk(u) for u in cands[:5]]
                   first = items[0]
                   first["alts"] = items[1:]
+                  for x in items:
+                      if re.search(r"preview|trailer|teaser|thumb|sprite|/ads?/|promo", x["url"], re.I) or is_youtube(URL):
+                          x["weak"] = True
                   return [first]
               if depth == 0:
                   for mm in re.finditer(r'<iframe[^>]+src=["\']([^"\']+)["\']', page, re.I):
@@ -1984,11 +2122,15 @@ jobs:
           def download_items(items, use_proxy):
               out = []
               for i, it in enumerate(items[:MAX_ITEMS]):
-                  got = download_one(it, i, use_proxy)
+                  got, used = download_one(it, i, use_proxy), it
                   for alt in it.get("alts") or []:
                       if got:
                           break
-                      got = download_one(alt, i, use_proxy)
+                      got, used = download_one(alt, i, use_proxy), alt
+                  if not got:
+                      degraded("an item could not be downloaded")
+                  elif used.get("weak"):
+                      degraded("last-resort source")
                   out += got
               return out
 
@@ -2057,8 +2199,13 @@ jobs:
           def probe_info():
               """What yt-dlp knows about the link (nothing is downloaded). {} when it can't be read or the link has several items."""
               try:
-                  r = subprocess.run(base_cmd(URL, False, None) + ["-J", "--no-playlist", "--no-warnings", "--", URL],
+                  r = subprocess.run(base_cmd(URL, False, None) + ["-J", "--no-playlist", "--", URL],
                                      capture_output=True, text=True, errors="replace", timeout=120, stdin=subprocess.DEVNULL)
+                  lines = (r.stderr or "").splitlines()
+                  log_warnings([x for x in lines if x.startswith("WARNING")])
+                  if r.returncode != 0:
+                      err = next((x for x in reversed(lines) if x.startswith("ERROR")), "")
+                      print("quality menu: yt-dlp exit code", r.returncode, "|", redact(err)[:250])
                   info = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else {}
               except Exception as e:
                   print("quality menu: could not read the link:", type(e).__name__)
@@ -2072,7 +2219,7 @@ jobs:
 
 
           def quality_options(info):
-              """[(height, approximate bytes or None)], best first: the heights that really exist (H.264 ones when there are any,
+              """[(resolution, approximate bytes or None, resolution)], best first: the resolutions that really exist (H.264 ones when there are any,
               because that is what the bot sends), at most six."""
               dur = info.get("duration") or 0
               fm = [f for f in (info.get("formats") or []) if isinstance(f, dict)]
@@ -2082,13 +2229,15 @@ jobs:
               aud = [f for f in fm if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")]
               best_audio = max(aud, key=lambda f: f.get("abr") or f.get("tbr") or 0, default=None)
               audio_size = fmt_size(best_audio, dur) or 0
+              def res(f):   # the smaller side: what yt-dlp's "res" sorting compares (a 720x1280 video is "720p")
+                  return min(int(f.get("width") or f["height"]), int(f["height"]))
+
               out = []
-              for h in sorted({int(f["height"]) for f in pool}, reverse=True):
-                  best = max((f for f in pool if int(f["height"]) == h), key=lambda f: f.get("tbr") or 0)
+              for r in sorted({res(f) for f in pool if res(f) >= 144}, reverse=True):
+                  best = max((f for f in pool if res(f) == r), key=lambda f: f.get("tbr") or 0)
                   size = fmt_size(best, dur)
                   muxed = best.get("acodec") not in (None, "none")
-                  res = min(int(best.get("width") or h), h)   # the smaller side: what yt-dlp's "res" sorting compares
-                  out.append((h, (size + (0 if muxed else audio_size)) if size else None, res))
+                  out.append((r, (size + (0 if muxed else audio_size)) if size else None, r))
               return out[:6]
 
 
@@ -2988,7 +3137,7 @@ jobs:
           ERROR_RULES = [
               (r"not a bot|sign in to confirm", "verify"),
               (r"geo.?restrict|in your country|in your region|your location|country", "geo"),
-              (r"429|rate.?limit|too many requests|try again later|403|forbidden|blocked|network security|captcha", "limited"),
+              (r"429|rate.?limit|content isn.?t available|too many requests|try again later|403|forbidden|blocked|network security|captcha", "limited"),
               (r"private|log ?in|logged|sign ?in|cookies|authenticat|confirm your age|age.?restrict|empty media response|accessible in your browser", "login"),
               (r"not available|unavailable|removed|deleted|does not exist|no longer|not found|404|410", "gone"),
               (r"no video|no media|unsupported url|there is no|no formats", "nomedia"),
@@ -3012,7 +3161,7 @@ jobs:
               if got or fl["oversize"] or fl["filtered"]:
                   return got, err, fl
               used_proxy = False
-              if BLOCK_RE.search(err or ""):
+              if BLOCK_RE.search(err or "") or RATE_LIMITED[0]:
                   if ensure_proxy():
                       status.set(render(T["proxy"]), force=True)
                       got, err2, fl = run_ladder(limit, True)
@@ -3020,13 +3169,22 @@ jobs:
                       err = err2 or err
                       if got or fl["oversize"] or fl["filtered"]:
                           return got, err, fl
-              if "unsupported url" not in (err or "").lower() and refresh_ytdlp():
+              # YouTube can also limit the cookie account: one attempt without cookies
+              if RATE_LIMITED[0] and is_youtube(URL) and os.path.exists(COOKIES_FILE):
+                  print("rate limited: trying without cookies")
+                  NO_COOKIES[0] = True
+                  got, _, fl = run_ladder(limit, used_proxy)
+                  NO_COOKIES[0] = False
+                  if got or fl["oversize"] or fl["filtered"]:
+                      return got, err, fl
+              # a newer yt-dlp does not lift a rate limit
+              if not RATE_LIMITED[0] and "unsupported url" not in (err or "").lower() and refresh_ytdlp():
                   got, err2, fl = run_ladder(limit, used_proxy)
                   err = err2 or err
                   if got or fl["oversize"] or fl["filtered"]:
                       return got, err, fl
               items = resolve_fallback(used_proxy)
-              if not items and not used_proxy and BLOCK_RE.search(err or "") and ensure_proxy():
+              if not items and not used_proxy and (BLOCK_RE.search(err or "") or RATE_LIMITED[0]) and ensure_proxy():
                   items = resolve_fallback(True)
                   used_proxy = True
               if items:
@@ -3038,8 +3196,8 @@ jobs:
               """Ask yt-dlp for direct media URLs without downloading. Returns (items, error line)."""
               cmd = base_cmd(URL, use_proxy) + [
                   "-J", "--playlist-items", "1:%d" % MAX_ITEMS, "-f", "b[protocol^=http]/b/bv*+ba",
-                  "-S", sort_for(first_cap()), "--", URL,
-              ]
+                  "-S", sort_for(first_cap()),
+              ] + (["--no-playlist"] if is_youtube(URL) else []) + ["--", URL]
               try:
                   r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=240,
                                      stdin=subprocess.DEVNULL)
@@ -3047,11 +3205,13 @@ jobs:
                   print("yt-dlp links failed:", type(e).__name__)
                   return [], ""
               err = ""
+              log_warnings([x for x in (r.stderr or "").splitlines() if x.startswith("WARNING")])
               for line in (r.stderr or "").splitlines():
                   if line.startswith("ERROR"):
                       err = line
               if err:
                   print("yt-dlp:", redact(err)[:300])
+                  note_rate_limit(err)
               try:
                   data = json.loads(r.stdout)
               except Exception:
@@ -3144,7 +3304,7 @@ jobs:
                       fail_key("live")
                   if fl["oversize"]:
                       fail_key("toobig_botapi" if UP == "b" else "toobig")
-                  fail_key(classify_error(last_err))
+                  fail_key("limited" if RATE_LIMITED[0] else classify_error(last_err))
 
               cut = len(got) > MAX_ITEMS
               candidates = [f for f in got[:MAX_ITEMS] if valid_media(f)]
@@ -3196,7 +3356,7 @@ jobs:
                   notes.append(T["partial"] % (sent, attempted))
               if cut:
                   notes.append(T["cut_note"] % MAX_ITEMS)
-              report_done(True, reason="ok" if clean else "partial")
+              report_done(True, reason="ok" if clean and not DEGRADED else "partial")
               if notes and not IM:
                   notify("\n\n".join(notes))
               clear_status()

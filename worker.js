@@ -69,7 +69,7 @@ const SITE_LABELS = "Instagram, TikTok, X, Pinterest, Reddit, YouTube";
 // (pinterest.* with any country domain is matched separately below)
 // ============================================================================
 
-const VERSION = "4.4";
+const VERSION = "4.6";
 const MAX_LINKS = 3;
 const QUALITY_NAMES = { H: "Best", M: "Medium", L: "Low" };
 const UPLOAD_NAMES = { a: "Auto", b: "Bot API", m: "MTProto" };
@@ -508,7 +508,7 @@ function cleanOpts(v) {
 // Where the quality list of a link is stored ("" = a link whose content may change: never stored).
 function menuKey(p) {
   const id = p && p.u ? contentId(p.u) : null;
-  return id ? "qo:" + id + (p.imp ? "|imp" : "") : "";
+  return id ? "qr:" + id + (p.imp ? "|imp" : "") : "";
 }
 
 // The same file with another Spoiler or Source setting: those are applied when a file_id is sent, so they are not
@@ -1077,7 +1077,9 @@ class Core {
       this.failFollowers(j, false);
     }
     if (a.sv && j.rid && this.S.rn[j.rid]) this.S.rn[j.rid].pl = 1;
-    this.releaseRunner(j, true, now); // the runner reported properly: it stays warm for the next job
+    // The runner stays warm, unless the job says its address is rate-limited. It is dropped here, before schedule(),
+    // so no job can be handed to it; its next request for work is answered with "exit".
+    this.releaseRunner(j, !a.retire, now);
     await this.putJob(j);
     await this.schedule();
     return { cancelled: j.st === "cancelled", tm };
@@ -1290,7 +1292,7 @@ class Core {
       for (const [k, v] of dd) if (!v || now - v.ts > DEDUP_TTL_MS) await this.s.delete(k);
       for (const [k, v] of await this.s.list({ prefix: "fi:" })) if (!v || now - v.ts > DEDUP_TTL_MS) await this.s.delete(k);
       for (const [k, v] of await this.s.list({ prefix: "fm:" })) if (!v || now - v.ts > DEDUP_TTL_MS) await this.s.delete(k);
-      for (const [k, v] of await this.s.list({ prefix: "qo:" })) if (!v || now - v.ts > DEDUP_TTL_MS) await this.s.delete(k);
+      for (const [k, v] of await this.s.list({ prefix: "qr:" })) if (!v || now - v.ts > DEDUP_TTL_MS) await this.s.delete(k);
       for (const [k, v] of await this.s.list({ prefix: "iq:" })) if (!v || now - v.ts > 2 * 3600000) await this.s.delete(k);
       if (now - (this.S.mmAt || 0) > 3600000) {
         this.S.mmAt = now; // once an hour: forget the links of messages older than two weeks
@@ -2567,10 +2569,21 @@ function contentId(href) {
   return "u:" + h + path + (q.length ? "?" + q.map(([k, v]) => k + "=" + v).join("&") : "");
 }
 
+// Bumped for the links that could be cached with wrong or incomplete files before 4.6: their old entries are not reused.
+function cacheGen(href) {
+  try {
+    const u = new URL(href);
+    const h = u.hostname.toLowerCase();
+    if (/(^|\.)(instagram\.com|tiktok\.com|pin\.it)$/.test(h) || /(^|\.)pinterest\.[a-z.]+$/.test(h)) return "2~";
+    if (/(^|\.)(youtube\.com|youtu\.be)$/.test(h) && u.searchParams.has("list")) return "2~";
+  } catch {}
+  return "";
+}
+
 // The same content with different options (quality, spoiler, source caption) is a different result.
 const dedupeKey = (href, quality, s) => {
   const id = contentId(href);
-  return id ? `${id}|${quality}|${s.sp}|${s.n}` : "";
+  return id ? `${cacheGen(href)}${id}|${quality}|${s.sp}|${s.n}` : "";
 };
 
 // The cache key of a choice in the quality menu: "R720", or "a" for audio only. s = { q, sp, n }.
@@ -3811,7 +3824,7 @@ async function handleCb(request, env, ctx, base) {
     if (b.op === "done") {
       if (!co) return json({});
       const r = await co.call("done", {
-        id, ok: !!b.ok, retryable: !!b.retryable, cancelled: !!b.cancelled, reason: String(b.reason || "").slice(0, 40), ids: b.ids, fids: b.fids, opts: b.opts, sv: !!b.sv, base, lim,
+        id, ok: !!b.ok, retryable: !!b.retryable, cancelled: !!b.cancelled, reason: String(b.reason || "").slice(0, 40), ids: b.ids, fids: b.fids, opts: b.opts, sv: !!b.sv, retire: !!b.retire, base, lim,
       });
       if (r.fx && r.fx.length) later(ctx, runFx(env, co, r.fx, base, 0));
       if (r.tm) later(ctx, recordTimings(env, co, r.tm));
